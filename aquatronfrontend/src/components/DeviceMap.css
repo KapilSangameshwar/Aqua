@@ -1,0 +1,23 @@
+.leaflet-marker-icon-red {
+  background: #ff1744;
+  border-radius: 50%;
+  box-shadow: 0 0 16px 6px #ff1744, 0 0 2px 2px #ff1744;
+  width: 20px;
+  height: 20px;
+  display: block;
+  border: 2px solid #fff;
+}
+
+.leaflet-marker-icon-green {
+  background: #00e676;
+  border-radius: 50%;
+  box-shadow: 0 0 16px 6px #00e676, 0 0 2px 2px #00e676;
+  width: 20px;
+  height: 20px;
+  display: block;
+  border: 2px solid #fff;
+}
+
+.leaflet-marker-glow {
+  box-shadow: 0 0 24px 8px #ff1744, 0 0 2px 2px #ff1744;
+}

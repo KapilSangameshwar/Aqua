@@ -1,0 +1,527 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <Update.h>
+#include <WiFiManager.h>         
+//https://github.com/tzapu/WiFiManager WiFi Configuration Magic
+
+#define AP_SSID "AQUA1"
+#define AP_PASSWD "aquatron123"
+#define HOSTNAME "stm32-chem-analyzer"
+#define STM32_BAUD_RATE 115200
+#define STM32_RX_PIN 3
+#define STM32_TX_PIN 1
+
+#define WS_BACKEND_IP "103.224.247.23"
+#define WS_BACKEND_PORT 8082
+#define BUFFER_SIZE 512
+
+// STM32 Bootloader Protocol Constants
+#define STM32_ACK 0x79
+#define STM32_NACK 0x1F
+#define STM32_SYNC 0x7F
+#define STM32_GET_CMD 0x00
+#define STM32_GET_ID 0x02
+#define STM32_READ_MEM 0x11
+#define STM32_WRITE_MEM 0x31
+#define STM32_ERASE 0x44
+#define STM32_GO 0x21
+
+WiFiManager wifiManager;
+HardwareSerial STM32Serial(0);
+WebSocketsClient wsBackend;
+uint8_t serialToWifi[BUFFER_SIZE];
+
+// Packet buffering variables
+uint8_t packetBuffer[BUFFER_SIZE];
+int packetBufferPos = 0;
+unsigned long lastByteTime = 0;
+
+
+// OTA status tracking
+bool otaInProgress = false;
+String currentFirmwareVersion = "1.0.0";
+int otaProgress = 0;
+
+void printHex(const char* label, const uint8_t* data, size_t len) {
+    Serial.print(label);
+    for (size_t i = 0; i < len; i++) {
+        Serial.printf("%02X ", data[i]);
+    }
+    Serial.println();
+}
+
+// String getDeviceId() {
+//     uint64_t mac = ESP.getEfuseMac();
+//     return String((uint32_t)(mac >> 32), HEX) + String((uint32_t)mac, HEX);
+// }
+
+String getDeviceId() {
+    return "ffffffff0101";
+}
+void setupWiFi() {
+    
+//first parameter is name of access point, second is the password
+
+    Serial.print("Connecting to WiFi: ");
+    wifiManager.autoConnect(AP_SSID, AP_PASSWD);
+    // Serial.println(SSID);
+    // WiFi.mode(WIFI_STA);
+    // WiFi.begin(SSID, PASSWD);
+    // int attempts = 0;
+    // while (WiFi.status() != WL_CONNECTED && attempts < 60) {
+    //     delay(500);
+    //     Serial.print(".");
+    //     attempts++;
+    // }
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("\nWiFi connected successfully!");
+        Serial.print("IP address: ");
+        Serial.println(WiFi.localIP());
+    } else {
+        Serial.println("\nWiFi connection failed!");
+    }
+}
+
+// STM32 Bootloader Communication Functions
+bool waitForSTM32Response(uint8_t expected, uint32_t timeoutMs = 1000) {
+    uint32_t startTime = millis();
+    while (millis() - startTime < timeoutMs) {
+        if (STM32Serial.available()) {
+            uint8_t response = STM32Serial.read();
+            Serial.printf("STM32 Response: 0x%02X (Expected: 0x%02X)\n", response, expected);
+            return response == expected;
+        }
+        delay(1);
+    }
+    Serial.println("STM32 Response timeout!");
+    return false;
+}
+
+bool sendSTM32Command(uint8_t cmd) {
+    uint8_t cmdPacket[2] = {cmd, ~cmd}; // Command + complement
+    STM32Serial.write(cmdPacket, 2);
+    return waitForSTM32Response(STM32_ACK, 2000);
+}
+
+bool syncWithBootloader() {
+    Serial.println("Syncing with STM32 bootloader...");
+    
+    // Send sync byte
+    STM32Serial.write(STM32_SYNC);
+    if (!waitForSTM32Response(STM32_ACK, 3000)) {
+        Serial.println("Failed to sync with bootloader");
+        return false;
+    }
+    
+    Serial.println("Bootloader sync successful!");
+    return true;
+}
+
+bool eraseSTM32Flash() {
+    Serial.println("Erasing STM32 flash...");
+    
+    if (!sendSTM32Command(STM32_ERASE)) {
+        Serial.println("Failed to send erase command");
+        return false;
+    }
+    
+    // Send mass erase command (0xFF 0x00)
+    uint8_t eraseCmd[2] = {0xFF, 0x00};
+    STM32Serial.write(eraseCmd, 2);
+    
+    if (!waitForSTM32Response(STM32_ACK, 30000)) {  // 30 sec timeout for erase
+        Serial.println("Flash erase failed");
+        return false;
+    }
+    
+    Serial.println("Flash erase completed successfully!");
+    return true;
+}
+
+bool writeSTM32Memory(uint32_t address, const uint8_t* data, size_t length) {
+    if (length > 256) {
+        Serial.println("Write length too large (max 256 bytes)");
+        return false;
+    }
+    
+    // Send write memory command
+    if (!sendSTM32Command(STM32_WRITE_MEM)) {
+        return false;
+    }
+    
+    // Send address
+    uint8_t addrBytes[5];
+    addrBytes[0] = (address >> 24) & 0xFF;
+    addrBytes[1] = (address >> 16) & 0xFF;
+    addrBytes[2] = (address >> 8) & 0xFF;
+    addrBytes[3] = address & 0xFF;
+    addrBytes[4] = addrBytes[0] ^ addrBytes[1] ^ addrBytes[2] ^ addrBytes[3]; // Checksum
+    
+    STM32Serial.write(addrBytes, 5);
+    if (!waitForSTM32Response(STM32_ACK, 2000)) {
+        Serial.println("Address send failed");
+        return false;
+    }
+    
+    // Send data length and data
+    uint8_t dataPacket[257]; // Max 256 bytes + length
+    dataPacket[0] = length - 1; // STM32 expects N-1
+    memcpy(&dataPacket[1], data, length);
+    
+    // Calculate checksum
+    uint8_t checksum = dataPacket[0];
+    for (size_t i = 0; i < length; i++) {
+        checksum ^= data[i];
+    }
+    dataPacket[length + 1] = checksum;
+    
+    STM32Serial.write(dataPacket, length + 2);
+    if (!waitForSTM32Response(STM32_ACK, 5000)) {
+        Serial.printf("Data write failed at address 0x%08X\n", address);
+        return false;
+    }
+    
+    return true;
+}
+
+bool sendBootloaderEntryCommand() {
+    Serial.println("Sending bootloader entry command to STM32...");
+    
+    // Build CMD_ENTER_BOOTLOADER packet: [0xAA][0x0F][0x00][0xA5][0x55]
+    uint8_t bootloaderCmd[5] = {0xAA, 0x0F, 0x00, 0xA5, 0x55};
+    
+    STM32Serial.write(bootloaderCmd, 5);
+    printHex("Bootloader CMD->STM32: ", bootloaderCmd, 5);
+    
+    // Wait for STM32 to reset and enter bootloader mode
+    delay(2000);
+    
+    return true;
+}
+
+void updateOTAProgress(int progress, String message) {
+    otaProgress = progress;
+    
+    DynamicJsonDocument progressDoc(512);
+    progressDoc["deviceId"] = getDeviceId();
+    progressDoc["otaStatus"] = "progress";
+    progressDoc["progress"] = progress;
+    progressDoc["message"] = message;
+    progressDoc["timestamp"] = millis();
+    
+    String progressMsg;
+    serializeJson(progressDoc, progressMsg);
+    wsBackend.sendTXT(progressMsg);
+    
+    Serial.printf("OTA Progress: %d%% - %s\n", progress, message.c_str());
+}
+
+bool performSTM32OTAUpdate(String firmwareUrl) {
+    otaInProgress = true;
+    otaProgress = 0;
+    
+    updateOTAProgress(5, "Starting OTA update");
+    
+    // Step 1: Send bootloader entry command
+    if (!sendBootloaderEntryCommand()) {
+        reportOTAResult(false, "Failed to send bootloader entry command");
+        return false;
+    }
+    
+    updateOTAProgress(10, "STM32 entering bootloader mode");
+    
+    // Step 2: Sync with bootloader
+    if (!syncWithBootloader()) {
+        reportOTAResult(false, "Failed to sync with STM32 bootloader");
+        return false;
+    }
+    
+    updateOTAProgress(20, "Connected to STM32 bootloader");
+    
+    // Step 3: Download firmware
+    HTTPClient http;
+    http.begin(firmwareUrl);
+    http.setTimeout(30000); // 30 second timeout
+    
+    updateOTAProgress(25, "Downloading firmware");
+    
+    int httpCode = http.GET();
+    if (httpCode != HTTP_CODE_OK) {
+        http.end();
+        reportOTAResult(false, "Failed to download firmware: HTTP " + String(httpCode));
+        return false;
+    }
+    
+    int firmwareSize = http.getSize();
+    if (firmwareSize <= 0) {
+        http.end();
+        reportOTAResult(false, "Invalid firmware size");
+        return false;
+    }
+    
+    updateOTAProgress(35, "Firmware downloaded, size: " + String(firmwareSize) + " bytes");
+    
+    // Step 4: Erase flash
+    updateOTAProgress(40, "Erasing STM32 flash memory");
+    if (!eraseSTM32Flash()) {
+        http.end();
+        reportOTAResult(false, "Failed to erase STM32 flash");
+        return false;
+    }
+    
+    updateOTAProgress(50, "Flash erased successfully");
+    
+    // Step 5: Write firmware
+    WiFiClient* stream = http.getStreamPtr();
+    const uint32_t flashStartAddr = 0x08000000; // STM32H7 flash start
+    const size_t chunkSize = 256; // STM32 bootloader max write size
+    uint32_t currentAddr = flashStartAddr;
+    int totalWritten = 0;
+    
+    uint8_t buffer[chunkSize];
+    
+    while (http.connected() && (firmwareSize > totalWritten)) {
+        size_t bytesToRead = min((size_t)(firmwareSize - totalWritten), chunkSize);
+        size_t bytesRead = stream->readBytes(buffer, bytesToRead);
+        
+        if (bytesRead == 0) {
+            delay(1);
+            continue;
+        }
+        
+        if (!writeSTM32Memory(currentAddr, buffer, bytesRead)) {
+            http.end();
+            reportOTAResult(false, "Failed to write firmware at address 0x" + String(currentAddr, HEX));
+            return false;
+        }
+        
+        currentAddr += bytesRead;
+        totalWritten += bytesRead;
+        
+        // Update progress
+        int progress = 50 + (totalWritten * 40 / firmwareSize);
+        if (progress % 5 == 0) { // Update every 5%
+            updateOTAProgress(progress, "Writing firmware: " + String(totalWritten) + "/" + String(firmwareSize) + " bytes");
+        }
+        
+        delay(1); // Small delay to prevent watchdog timeout
+    }
+    
+    http.end();
+    
+    updateOTAProgress(95, "Firmware write completed");
+    
+    // Step 6: Jump to application
+    Serial.println("Jumping to new firmware...");
+    if (!sendSTM32Command(STM32_GO)) {
+        reportOTAResult(false, "Failed to send GO command");
+        return false;
+    }
+    
+    // Send application start address (0x08000000)
+    uint8_t appAddr[5] = {0x08, 0x00, 0x00, 0x00, 0x08}; // Address + checksum
+    STM32Serial.write(appAddr, 5);
+    
+    updateOTAProgress(100, "OTA update completed successfully");
+    reportOTAResult(true, "STM32 firmware updated successfully");
+    
+    return true;
+}
+
+void reportOTAResult(bool success, String message) {
+    DynamicJsonDocument resultDoc(512);
+    resultDoc["deviceId"] = getDeviceId();
+    resultDoc["otaStatus"] = success ? "success" : "failed";
+    resultDoc["message"] = message;
+    resultDoc["timestamp"] = millis();
+    resultDoc["firmwareVersion"] = currentFirmwareVersion;
+    resultDoc["progress"] = success ? 100 : otaProgress;
+    
+    String resultMsg;
+    serializeJson(resultDoc, resultMsg);
+    
+    wsBackend.sendTXT(resultMsg);
+    Serial.printf("OTA Result: %s - %s\n", success ? "SUCCESS" : "FAILED", message.c_str());
+    
+    otaInProgress = false;
+    otaProgress = 0;
+}
+
+void handleOTARequest(JsonDocument& doc) {
+    if (otaInProgress) {
+        reportOTAResult(false, "OTA update already in progress");
+        return;
+    }
+    
+    String firmwareUrl = doc["firmwareUrl"] | "";
+    String targetVersion = doc["version"] | "";
+    
+    if (firmwareUrl.length() == 0) {
+        reportOTAResult(false, "Missing firmware URL");
+        return;
+    }
+    
+    Serial.printf("OTA Request: %s (version: %s)\n", firmwareUrl.c_str(), targetVersion.c_str());
+    
+    // Start OTA update
+    if (performSTM32OTAUpdate(firmwareUrl)) {
+        currentFirmwareVersion = targetVersion;
+    }
+}
+
+void wsBackendEvent(WStype_t type, uint8_t * payload, size_t length) {
+    switch (type) {
+        case WStype_CONNECTED: {
+            Serial.println("WebSocket client connected to backend!");
+            
+            // Send device info including OTA capability
+            DynamicJsonDocument deviceDoc(512);
+            deviceDoc["deviceId"] = getDeviceId();
+            deviceDoc["type"] = "chemical_analyzer";
+            deviceDoc["firmwareVersion"] = currentFirmwareVersion;
+            deviceDoc["otaCapable"] = true;
+            deviceDoc["status"] = "online";
+            deviceDoc["features"] = "stm32_ota,dual_uart,feedback_control";
+            
+            String deviceMsg;
+            serializeJson(deviceDoc, deviceMsg);
+            wsBackend.sendTXT(deviceMsg);
+            break;
+        }
+        case WStype_DISCONNECTED:
+            Serial.println("WebSocket client disconnected from backend!");
+            break;
+            
+        case WStype_TEXT: {
+            Serial.printf("Backend WebSocket text: %s\n", payload);
+            
+            // Parse JSON command
+            DynamicJsonDocument doc(1024);
+            DeserializationError error = deserializeJson(doc, payload);
+            
+            if (!error) {
+                String command = doc["command"] | "";
+                
+                if (command == "ota_update") {
+                    handleOTARequest(doc);
+                } else if (command == "get_status") {
+                    // Send current status
+                    DynamicJsonDocument statusDoc(256);
+                    statusDoc["deviceId"] = getDeviceId();
+                    statusDoc["status"] = otaInProgress ? "updating" : "ready";
+                    statusDoc["firmwareVersion"] = currentFirmwareVersion;
+                    statusDoc["progress"] = otaProgress;
+                    String statusMsg;
+                    serializeJson(statusDoc, statusMsg);
+                    wsBackend.sendTXT(statusMsg);
+                } else if (command == "reboot_stm32") {
+                    // Send bootloader entry command for testing
+                    sendBootloaderEntryCommand();
+                }
+            }
+            break;
+        }
+        case WStype_BIN:
+            if (!otaInProgress) {  // Only forward data if not doing OTA
+                Serial.printf("Backend WebSocket binary: %d bytes\n", length);
+                printHex("Backend WS->STM32: ", payload, length);
+                STM32Serial.write(payload, length);
+            }
+            break;
+            
+        case WStype_ERROR:
+            Serial.println("WebSocket backend error!");
+            break;
+        default:
+            break;
+    }
+}
+
+void setupSerial() {
+    Serial.printf("STM32 Serial initialized on pins RX:%d, TX:%d, Baud:%d\n", 
+                  STM32_RX_PIN, STM32_TX_PIN, STM32_BAUD_RATE);
+    STM32Serial.begin(STM32_BAUD_RATE, SERIAL_8N1, STM32_RX_PIN, STM32_TX_PIN);
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+    Serial.println("\n=== STM32 Chemical Analysis System - WiFi Bridge with OTA ===");
+    Serial.printf("Device ID: %s\n", getDeviceId().c_str());
+    Serial.printf("Firmware Version: %s\n", currentFirmwareVersion.c_str());
+    
+    setupSerial();
+    setupWiFi();
+
+    wsBackend.begin(WS_BACKEND_IP, WS_BACKEND_PORT, "/");
+    wsBackend.onEvent(wsBackendEvent);
+    wsBackend.setReconnectInterval(5000);
+    
+    // Increase WebSocket message size limit to handle large packets (default is 1024)
+    wsBackend.enableHeartbeat(15000, 3000, 2); // ping interval, pong timeout, disconnect after failures
+    
+    Serial.printf("WebSocket client connecting to ws://%s:%d\n", WS_BACKEND_IP, WS_BACKEND_PORT);
+    Serial.println("Setup complete. Ready for OTA updates and normal operation...");
+}
+
+// Heartbeat timer
+unsigned long lastHeartbeat = 0;
+const unsigned long heartbeatInterval = 20000; // 20 seconds
+
+// Packet timeout constant
+const unsigned long PACKET_TIMEOUT = 50; // 50ms timeout between bytes
+
+void sendDeviceHeartbeat() {
+    DynamicJsonDocument heartbeatDoc(256);
+    heartbeatDoc["deviceId"] = getDeviceId(); // Use same deviceId as registration
+    heartbeatDoc["type"] = "heartbeat";
+    heartbeatDoc["timestamp"] = millis();
+    String heartbeatMsg;
+    serializeJson(heartbeatDoc, heartbeatMsg);
+    wsBackend.sendTXT(heartbeatMsg);
+    Serial.printf("Device heartbeat sent (%s)\n", getDeviceId().c_str());
+}
+
+void loop() {
+    wsBackend.loop();
+
+    // Forward STM32 serial data to backend with proper packet buffering
+    if (!otaInProgress) {
+        // Read bytes as they arrive
+        while (STM32Serial.available()) {
+            if (packetBufferPos < BUFFER_SIZE) {
+                packetBuffer[packetBufferPos++] = STM32Serial.read();
+                lastByteTime = millis();
+            } else {
+                Serial.println("ERROR: Packet buffer overflow!");
+                packetBufferPos = 0;
+                break;
+            }
+        }
+        
+        // Send buffered packet if timeout occurred (no more bytes coming)
+        if (packetBufferPos > 0 && (millis() - lastByteTime) > PACKET_TIMEOUT) {
+            if (wsBackend.isConnected()) {
+                wsBackend.sendBIN(packetBuffer, packetBufferPos);
+                printHex("STM32->WS: ", packetBuffer, packetBufferPos);
+            } else {
+                Serial.println("WebSocket not connected, dropping packet");
+            }
+            packetBufferPos = 0; // Reset buffer
+        }
+    }
+
+    // ESP32 heartbeat disabled - only STM32 sends heartbeats
+    // if (!otaInProgress && wsBackend.isConnected()) {
+    //     unsigned long now = millis();
+    //     if (now - lastHeartbeat > heartbeatInterval) {
+    //         sendDeviceHeartbeat();
+    //         lastHeartbeat = now;
+    //     }
+    // }
+
+    delay(10);
+}

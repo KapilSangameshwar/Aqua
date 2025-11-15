@@ -1,0 +1,4007 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Chemical Analyzer System - Restructured (Fixed)
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2025 STMicroelectronics.
+  * All rights reserved.
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include <string.h>
+#include <strings.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <stdint.h>
+
+/* ===== Flash persistence support (added) ===== */
+/* Choose a safe region in Bank2 so we never erase the bank we are executing from. */
+#ifndef FLASH_CFG_START_ADDR
+#define FLASH_CFG_START_ADDR   (FLASH_BASE + FLASH_BANK_SIZE)             /* Bank2 start: 0x08100000 on 2MB devices */
+#endif
+#ifndef FLASH_CFG_END_ADDR
+#define FLASH_CFG_END_ADDR     (FLASH_CFG_START_ADDR + FLASH_SECTOR_SIZE - 1U)
+#endif
+
+/* Record format header (16 bytes, 16B-aligned) */
+#define SETTINGS_MAGIC   (0x53474643UL) /* 'C''F''G''S' in little-endian: 0x53 0x47 0x46 0x43 on wire */
+#define SETTINGS_VERSION (1U)
+
+/* STM32H7 flashword size is 32 bytes (256 bits). Program in 32-byte chunks. */
+#ifndef FLASH_WORD_SIZE
+#define FLASH_WORD_SIZE  (32U)
+#endif
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;        /* SETTINGS_MAGIC */
+    uint16_t version;      /* SETTINGS_VERSION */
+    uint16_t reserved;     /* alignment/padding */
+    uint32_t payload_len;  /* number of valid payload bytes */
+    uint32_t crc32;        /* CRC32 over payload bytes */
+} SettingsHeader;
+
+/* Forward declarations for flash helpers (ported from flash_basic and adapted) */
+static void Flash_Erase(uint32_t startAddr, uint32_t endAddr);
+static void Flash_VerifyErase(uint32_t startAddr, uint32_t endAddr);
+static bool Flash_Write(uint32_t startAddr, const uint64_t *data, uint32_t numFlashWords, uint32_t total_data_len);
+static void Flash_VerifyWrite(uint32_t startAddr, const uint64_t *expected, uint32_t numFlashWords);
+static void Flash_Read(uint32_t startAddr, uint32_t num128Words);
+
+/* Internal helpers */
+// Functions already defined elsewhere
+static void load_persisted_settings_if_any(void);
+static void load_and_resend_swp_if_any(void);
+static bool swp_persist_payload(const uint8_t *payload, uint16_t len);
+static bool swp_read_payload(uint8_t *out_buf, uint16_t *inout_len);
+static void send_swp_parameters(const uint8_t *payload, uint16_t len);
+static bool apply_swp_payload_once(const uint8_t *payload, uint16_t len);
+
+/* Private defines -----------------------------------------------------------*/
+#define UART_RINGBUF_SIZE           1024
+#define ELEMENT_MIN_CAPACITY    	5
+#define ELEMENT_MAX_CAPACITY   	   512
+#define HPTF_OPTION_COUNT          3
+#define HARMONIC_OPTION_COUNT      3
+#define DEVICE_HEARTBEAT_INTERVAL_MS 6000
+#define PKT_HEADER                 0xAA
+#define PKT_END                    0x55
+#define PKT_MAX_PAYLOAD            512
+#define PKT_MAX_PACKET_SIZE        (6 + PKT_MAX_PAYLOAD)
+// #define PROTO_DEBUG 1
+// #define VERBOSE_SETTINGS_DEBUG 1
+#define STATUS_READY               0x01
+#define ELEMENT_DB_SIZE            (sizeof(element_db) / sizeof(ElementProfile))
+#define MAX_CORRECTION_HISTORY 		10
+
+/* Error codes */
+#define ACK_OK                    0x00
+#define ERR_INVALID_LEN           0x01
+#define ERR_INVALID_VALUE         0x02
+#define ERR_INVALID_ELEMENT       0x03
+#define ERR_LEN_MISMATCH          0x04
+#define ERR_ZERO_QUANTITY         0x05
+
+/*Feedback codes*/
+#define FEEDBACK_ENABLED               1
+#define FEEDBACK_MAX_ITERATIONS        5
+#define FEEDBACK_TOLERANCE             0.001f    // 3 decimal places (0.001V)
+#define FEEDBACK_CORRECTION_FACTOR     0.8f      // Damping factor for corrections
+#define ADC_VREF                       3.3f      // ADC reference voltage
+#define ADC_RESOLUTION                 65536     // 16-bit ADC (2^16)
+#define DAC_RESOLUTION                 4096      // 12-bit DAC (2^12)
+#define FEEDBACK_SETTLE_DELAY_MS       10        // Time to wait after DAC change
+
+// Non-volatile variable that survives software reset
+__attribute__((section(".noinit"))) uint32_t jump_to_bootloader_magic;
+
+// STM32H7A3ZI system memory bootloader address
+#define SYSMEM_RESET_VECTOR 0x1FF09800  // STM32H7A3 ROM bootloader address
+#define JUMP_TO_BOOTLOADER_MAGIC_CODE 0xDEADBEEF
+
+/* Private typedefs ----------------------------------------------------------*/
+typedef enum {
+    WAIT_HEADER,
+    WAIT_CMD,
+    WAIT_LEN,
+    WAIT_PAYLOAD,
+    WAIT_CHK,
+    WAIT_END
+} packet_state_t;
+
+typedef enum {
+    CMD_DEVICE_ONLINE        = 0x01,
+    CMD_GET_DEVICE_READY     = 0x02,
+    CMD_DEVICE_IS_READY      = 0x03,
+    CMD_SEND_SW_PARAMETERS   = 0x04,
+    CMD_DATA_ACK             = 0x05,
+    CMD_SET_DEVICE_SETTINGS  = 0x06,
+    CMD_GET_DEVICE_SETTINGS  = 0x07,
+    CMD_DEVICE_SETTINGS      = 0x08,
+	CMD_GET_FEEDBACK_INFO    = 0x09,
+	CMD_FEEDBACK_INFO        = 0x0A,
+	CMD_GET_DETAILED_FEEDBACK = 0x0B,
+	CMD_DETAILED_FEEDBACK     = 0x0C,
+	CMD_AUTO_FEEDBACK_SUMMARY = 0x0D,
+	CMD_AUTO_FEEDBACK_DETAILS = 0x0E,
+	CMD_ENTER_BOOTLOADER      = 0x0F,
+} CmdCode_t;
+
+typedef enum {
+    INTERFACE_UART2 = 0,
+    INTERFACE_UART10 = 1,
+    INTERFACE_BOTH = 2
+} comm_interface_t;
+
+typedef struct {
+    char symbol[3];
+    float vout_base;
+    uint32_t freq;
+} ElementProfile;
+
+typedef struct {
+    char symbol[3];
+    uint16_t quantity;
+} Element;
+
+typedef struct {
+    int free_fall;
+    int hptf;
+    char harmonic[10];
+    Element *elements;
+    uint8_t element_count;
+    uint8_t element_capacity;
+} TestInput;
+
+typedef struct {
+    float *vout;
+    uint32_t *freq;
+    char **     duration;  // Fixed: Should be char** not char*
+    char **element_symbols;
+    uint8_t count;
+    uint8_t capacity;
+} OutputResult;
+
+typedef struct {
+    uint8_t header;
+    uint8_t cmd;
+    uint16_t len; // 2-byte length for all commands
+    uint8_t payload[PKT_MAX_PAYLOAD];
+    uint8_t checksum;
+    uint8_t end;
+} UartPacket;
+
+// Deferred SWP packet handling to switch sequences seamlessly
+static volatile bool swp_deferred_pending = false;
+static UartPacket swp_deferred_pkt;                 // Holds metadata for deferred SWP
+static comm_interface_t swp_deferred_iface;         // Source interface for deferred SWP
+static uint8_t swp_deferred_storage[PKT_MAX_PAYLOAD]; // Storage for deferred SWP payload copy
+static volatile bool swp_loop_active = false;       // True while apply_swp_payload_once loop runs
+
+typedef struct {
+    uint8_t buffer[UART_RINGBUF_SIZE];
+    volatile uint16_t head;
+    volatile uint16_t tail;
+} RingBuffer;
+
+typedef struct {
+    uint8_t rx_buf[PKT_MAX_PACKET_SIZE];
+    uint16_t rx_pos;
+    packet_state_t state;
+    uint8_t rx_cmd;
+    uint16_t rx_len; // 2-byte length for all commands
+} PacketParser;
+
+typedef struct {
+    float target_voltage;
+    float measured_voltage;
+    uint32_t dac_value;
+    uint32_t corrected_dac_value;
+    uint8_t iterations;
+    bool converged;
+    float correction_steps[FEEDBACK_MAX_ITERATIONS];  // Store each correction step
+    float measured_steps[FEEDBACK_MAX_ITERATIONS];    // Store measured voltage at each step
+    uint32_t dac_steps[FEEDBACK_MAX_ITERATIONS];      // Store DAC values at each step
+    char element_symbol[3];                           // Which element this correction was for
+    uint32_t timestamp;
+} FeedbackResult;
+
+static struct {
+    FeedbackResult history[MAX_CORRECTION_HISTORY];
+    uint8_t history_count;
+    uint8_t history_index;  // Circular buffer index
+} correction_tracker = {0};
+
+/* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
+DAC_HandleTypeDef hdac1;
+
+UART_HandleTypeDef huart2;
+UART_HandleTypeDef huart10;
+
+/* Communication buffers */
+static RingBuffer uart2_ringbuf = {0};
+static RingBuffer uart10_ringbuf = {0};
+static PacketParser uart2_parser = {0};
+
+/* Flash buffer - statically aligned for optimal flash programming */
+static uint8_t __attribute__((aligned(32))) flash_buffer[4096];
+static PacketParser uart10_parser = {0};
+
+/* Global variable for tracking last target voltage */
+static float last_target_voltage_global = 0.0f;
+
+/* System configuration */
+static struct {
+    int freefall;
+    int hptf;
+    char harmonic[10];
+    uint16_t duration_ms;
+    bool shuffle_enabled;
+    bool heartbeat_enabled;
+    bool feedback_enabled;
+    float feedback_tolerance;
+    // Auto feedback sending controls
+    bool feedback_auto_send_enabled;   // if true, device pushes feedback automatically
+    uint8_t feedback_cadence_n;        // send feedback after every N full sequences (>=1)
+    uint32_t feedback_min_interval_ms; // minimum time between auto feedback sends
+    bool continuous_mode;              // if true, keep repeating sequences; otherwise run once
+} config = {
+    .freefall = 10,
+    .hptf = 500,
+    .harmonic = "FULL",
+    .duration_ms = 7000,
+    .shuffle_enabled = false,
+    .heartbeat_enabled = true,
+    .feedback_enabled = true,
+    .feedback_tolerance = FEEDBACK_TOLERANCE,
+    .feedback_auto_send_enabled = true,
+    .feedback_cadence_n = 1,
+    .feedback_min_interval_ms = 1000,
+    .continuous_mode = false
+};
+
+/* Element database management */
+static struct {
+    ElementProfile *table;
+    uint8_t count;
+    uint8_t capacity;
+} element_db_mgr = {0};
+
+/* System state */
+static struct {
+    uint32_t last_heartbeat_tick;
+    volatile bool stop_current_test;
+    uint8_t *dac_sequence;
+    uint8_t dac_sequence_capacity;
+    uint32_t last_feedback_send_tick;   // time of last auto feedback packet
+    bool last_sequence_completed;        // set true only when full DAC cycle completed
+    // Feedback statistics
+    struct {
+        uint32_t total_corrections;
+        uint32_t successful_corrections;
+        uint32_t failed_corrections;
+        float avg_error_before_correction;
+        float avg_error_after_correction;
+        uint32_t total_iterations;
+    } feedback_stats;
+    // Track how many full SWP sequences have been executed in the current loop
+    uint32_t feedback_iteration_count;
+    // Snapshot of last iteration per-element results to include in feedback packet
+    struct {
+        uint8_t element_count;
+        struct {
+            char symbol[3];                 // 2-char element symbol + NUL
+            float target_voltage_final;     // desired final voltage (post-amp)
+            float achieved_voltage_final;   // measured final voltage
+            uint16_t dac_value;             // final DAC code applied
+            uint8_t iterations;             // iterations used (0 if feedback disabled)
+            uint8_t converged;              // 1 if converged else 0
+        } elements[64];                     // max elements stored in snapshot
+    } last_iteration;
+} system_state = {0};
+
+/* Constant element database */
+static const ElementProfile element_db[] = {
+    {"Li", 3.71, 2226},   {"Ca", 2.95, 1765},   {"Na", 3.032, 1818},
+    {"Cl", 3.916, 2351},  {"Fe", 4.558, 2739},  {"Zn", 4.167, 2504},
+    {"Cu", 4.557, 2739},  {"Pb", 3.321, 1988},  {"Mg", 3.63, 2175},
+    {"Mn", 4.497, 2697},  {"Cd", 3.711, 2228},  {"K", 2.454, 1466},
+    {"B", 5.256, 3161},   {"F", 3.896, 2340},   {"Mo", 4.147, 2486},
+    {"Ni", 4.661, 2797},  {"Se", 3.423, 2052},  {"Si", 3.814, 2287},
+    {"Ag", 4.043, 2428},  {"As", 3.711, 2228},  {"Hg", 3.568, 2140},
+    {"P", 3.402, 2041},   {"Al", 4.065, 2439},  {"Cr", 1.343, 797},
+    {"Co", 4.66, 2797},   {"Ba", 2.598, 1554},  {"Am", 3.341, 1999},
+    {"NO", 4.660, 2797}
+};
+
+/* Function prototypes -------------------------------------------------------*/
+// Flash and voltage conversion helpers
+static uint32_t voltage_to_dac_value(float voltage);
+static uint32_t crc32_compute(const uint8_t *data, uint32_t len);
+static bool Flash_Write(uint32_t startAddr, const uint64_t *data, uint32_t numFlashWords, uint32_t total_data_len);
+
+// System initialization
+void SystemClock_Config(void);
+static void MPU_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_DAC1_Init(void);
+static void MX_ADC1_Init(void);  // Fixed: Added proper declaration
+static void MX_USART2_UART_Init(void);
+static void MX_USART10_UART_Init(void);
+static bool init_system(void);
+
+// Ring buffer operations
+static int ringbuf_get(RingBuffer *rb);
+static void ringbuf_advance_head(RingBuffer *rb);
+
+// Packet handling
+static int parse_packet_generic(RingBuffer *rb, PacketParser *parser, UartPacket *pkt_out);
+static bool validate_packet(PacketParser *parser);
+static void copy_packet_data(PacketParser *parser, UartPacket *pkt_out);
+static void reset_parser(PacketParser *parser);
+static void send_packet_to_interface(uint8_t cmd, uint8_t *payload, uint16_t len, comm_interface_t interface);
+static void send_packet(uint8_t cmd, uint8_t *payload, uint16_t len);
+
+// Communication
+static void uart_send_to_interface(const char *msg, comm_interface_t interface);
+static void uart_send(const char *msg);
+
+// Main loop
+static void main_loop_content(void);
+
+// Command processing
+static void handle_command_with_interface(UartPacket *pkt, comm_interface_t source_interface);
+static void handle_get_device_ready(comm_interface_t source_interface);
+static void handle_send_sw_parameters(UartPacket *pkt, comm_interface_t source_interface);
+static void handle_set_device_settings(UartPacket *pkt, comm_interface_t source_interface);
+static void handle_get_device_settings(comm_interface_t source_interface);
+static void handle_get_feedback_info(comm_interface_t source_interface);
+static void send_data_ack_to_interface(uint8_t status_code, const char *msg, comm_interface_t interface);
+static void send_heartbeat_packet(void);
+
+// Element database management
+static bool init_element_database(void);
+static bool ensure_element_db_capacity(uint8_t new_size);
+static const ElementProfile* find_element(const char *symbol);
+static bool update_or_add_element(const char *symbol, float vout_base, uint32_t freq);
+
+// Test processing
+static bool generate_output(TestInput *input, OutputResult *output);
+static void apply_output(OutputResult *output);
+static float get_harmonic_multiplier(const char *harmonic);
+static void shuffle_sequence(uint8_t count);
+
+// Utility functions
+static const char* harmonic_enum_to_str(uint8_t val);
+static void check_for_ready_command_stop(void);
+
+// Function prototypes to add
+static bool allocate_test_input(TestInput *input, uint8_t element_count);
+static void free_test_input(TestInput *input);
+static bool allocate_output_result(OutputResult *output, uint8_t element_count);
+static void free_output_result(OutputResult *output);
+static bool ensure_dac_sequence_capacity(uint8_t required_size);
+
+// Feedback functions
+static float read_adc_voltage(void);
+static bool calibrate_adc_if_needed(void);
+// Functions already defined elsewhere
+static bool perform_voltage_feedback_correction(float target_voltage, FeedbackResult *result, const char *element_symbol);
+static void store_correction_in_history(FeedbackResult *result);
+static void send_combined_feedback_info(comm_interface_t source_interface);
+
+// Debug printing functions
+static void print_device_settings_debug(uint8_t *payload, uint16_t len, comm_interface_t interface);
+static void print_feedback_info_debug(uint8_t *payload, uint16_t len, comm_interface_t interface);
+static void print_hex_payload(uint8_t *payload, uint16_t len, comm_interface_t interface);
+static void print_persisted_settings_decoded(comm_interface_t interface);
+
+//OTA Bootloader function
+static void check_bootloader_entry(void);
+static void handle_enter_bootloader(comm_interface_t source_interface);
+
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MPU Configuration--------------------------------------------------------*/
+  MPU_Config();
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* CRITICAL: Check for OTA bootloader entry request BEFORE any peripheral init */
+  check_bootloader_entry();
+
+    /* Initialize all configured peripherals */
+    MX_GPIO_Init();
+    MX_DAC1_Init();
+    MX_USART2_UART_Init();
+    MX_USART10_UART_Init();
+	MX_ADC1_Init();
+
+    /* Initialize system */
+    if (!init_system()) {
+        //uart_send("ERROR: System initialization failed!\r\n");
+        Error_Handler();
+    }
+
+    //uart_send("Chemical Analyzer System Ready\r\n");
+    //uart_send("Interfaces: UART2 (Wired) + UART10 (WiFi Bridge)\r\n");
+
+    /* Main loop */
+    while (1) {
+        main_loop_content();
+        HAL_Delay(10);
+    }
+}
+
+/* System Initialization Functions ------------------------------------------*/
+
+static bool init_system(void)
+{
+    // Initialize ring buffers and start UART interrupts
+    HAL_UART_Receive_IT(&huart2, &uart2_ringbuf.buffer[uart2_ringbuf.head], 1);
+    HAL_UART_Receive_IT(&huart10, &uart10_ringbuf.buffer[uart10_ringbuf.head], 1);
+
+    // Initialize element database
+    if (!init_element_database()) {
+        return false;
+    }
+
+    // Initialize DAC sequence
+    if (!ensure_dac_sequence_capacity(ELEMENT_MIN_CAPACITY)) {
+        uart_send("ERROR: Failed to allocate DAC sequence memory!\r\n");
+        return false;
+    }
+
+    srand(HAL_GetTick());
+
+    /* Load persisted settings (if valid) after DB init */
+    load_persisted_settings_if_any();
+
+    /* Restore last SWP parameters (if any) and re-send immediately */
+    load_and_resend_swp_if_any();
+
+    return true;
+}
+
+static bool init_element_database(void)
+{
+    element_db_mgr.capacity = ELEMENT_DB_SIZE;
+    element_db_mgr.table = malloc(sizeof(ElementProfile) * element_db_mgr.capacity);
+
+    if (element_db_mgr.table == NULL) {
+        return false;
+    }
+
+    memcpy(element_db_mgr.table, element_db, sizeof(ElementProfile) * ELEMENT_DB_SIZE);
+    element_db_mgr.count = ELEMENT_DB_SIZE;
+
+    return true;
+}
+
+/* Ring Buffer Functions ----------------------------------------------------*/
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2) {
+        ringbuf_advance_head(&uart2_ringbuf);
+        HAL_UART_Receive_IT(&huart2, &uart2_ringbuf.buffer[uart2_ringbuf.head], 1);
+    }
+    else if (huart->Instance == USART10) {
+        ringbuf_advance_head(&uart10_ringbuf);
+        HAL_UART_Receive_IT(&huart10, &uart10_ringbuf.buffer[uart10_ringbuf.head], 1);
+    }
+}
+
+static void ringbuf_advance_head(RingBuffer *rb)
+{
+    rb->head = (rb->head + 1) % UART_RINGBUF_SIZE;
+}
+
+static int ringbuf_get(RingBuffer *rb)
+{
+    if (rb->head == rb->tail) {
+        return -1; // empty
+    }
+
+    uint8_t val = rb->buffer[rb->tail];
+    rb->tail = (rb->tail + 1) % UART_RINGBUF_SIZE;
+    return val;
+}
+
+/* Packet Handling Functions -----------------------------------------------*/
+
+static int parse_packet_generic(RingBuffer *rb, PacketParser *parser, UartPacket *pkt_out)
+{
+    int byte;
+    while ((byte = ringbuf_get(rb)) != -1) {
+        uint8_t b = (uint8_t)byte;
+
+        switch (parser->state) {
+            case WAIT_HEADER:
+                if (b == PKT_HEADER) {
+                    parser->rx_buf[0] = b;
+                    parser->rx_pos = 1;
+                    parser->state = WAIT_CMD;
+                }
+                break;
+
+            case WAIT_CMD:
+                parser->rx_buf[parser->rx_pos++] = b;
+                parser->rx_cmd = b;
+                parser->state = WAIT_LEN;
+                parser->rx_len = 0; // reset length
+                break;
+
+            case WAIT_LEN:
+                parser->rx_buf[parser->rx_pos++] = b;
+                if (parser->rx_pos == 4) {
+                    // After two bytes, compute both LE and BE lengths
+                    uint16_t len_le = (uint16_t)parser->rx_buf[2] | ((uint16_t)parser->rx_buf[3] << 8);
+                    uint16_t len_be = ((uint16_t)parser->rx_buf[2] << 8) | (uint16_t)parser->rx_buf[3];
+                    // Start with LE
+                    parser->rx_len = len_le;
+                    // Heuristic 1: If LE exceeds max but BE is valid, choose BE
+                    if (parser->rx_len > PKT_MAX_PAYLOAD && len_be <= PKT_MAX_PAYLOAD) {
+                        parser->rx_len = len_be;
+#ifdef PROTO_DEBUG
+                        uart_send("PROTO: using BE length (LE>max)\r\n");
+#endif
+                    }
+                    // Heuristic 2: For parameter packets (cmd=CMD_SEND_SW_PARAMETERS), payload shape is 1+4*N
+                    // If both LE and BE are plausible (<= max), prefer the one that fits (len-1)%4==0 when possible.
+                    else if (parser->rx_len <= PKT_MAX_PAYLOAD && len_be <= PKT_MAX_PAYLOAD && parser->rx_cmd == CMD_SEND_SW_PARAMETERS) {
+                        bool le_fits = ((len_le >= 1) && (((len_le - 1U) % 4U) == 0U));
+                        bool be_fits = ((len_be >= 1) && (((len_be - 1U) % 4U) == 0U));
+                        if (!le_fits && be_fits) {
+                            parser->rx_len = len_be;
+#ifdef PROTO_DEBUG
+                            uart_send("PROTO: using BE length (fits 1+4*N)\r\n");
+#endif
+                        }
+                    }
+                    if (parser->rx_len > PKT_MAX_PAYLOAD) {
+#ifdef PROTO_DEBUG
+                        char dbg[64];
+                        snprintf(dbg, sizeof(dbg), "PROTO: oversize len=%u -> reset\r\n", parser->rx_len);
+                        uart_send(dbg);
+#endif
+                        reset_parser(parser);
+                        break;
+                    }
+#ifdef PROTO_DEBUG
+                    {
+                        char dbg[64];
+                        snprintf(dbg, sizeof(dbg), "PROTO: len=%u\r\n", parser->rx_len);
+                        uart_send(dbg);
+                    }
+#endif
+                    parser->state = (parser->rx_len == 0) ? WAIT_CHK : WAIT_PAYLOAD;
+                }
+                break;
+
+            case WAIT_PAYLOAD:
+                parser->rx_buf[parser->rx_pos++] = b;
+                if (parser->rx_pos == 4 + parser->rx_len) {
+                    parser->state = WAIT_CHK;
+                }
+                break;
+
+            case WAIT_CHK:
+                parser->rx_buf[parser->rx_pos++] = b;
+                parser->state = WAIT_END;
+                break;
+
+            case WAIT_END:
+                parser->rx_buf[parser->rx_pos++] = b;
+                if (b == PKT_END && validate_packet(parser)) {
+#ifdef PROTO_DEBUG
+                    uart_send("PROTO: packet accepted\r\n");
+#endif
+                    copy_packet_data(parser, pkt_out);
+                    reset_parser(parser);
+                    return 1;
+                }
+#ifdef PROTO_DEBUG
+                uart_send("PROTO: packet rejected -> reset\r\n");
+#endif
+                reset_parser(parser);
+                break;
+        }
+    }
+    return 0;
+}
+
+static bool validate_packet(PacketParser *parser)
+{
+    uint8_t chk_incl = 0;
+    uint8_t chk_excl = 0;
+    // Variant A (current): XOR over header, cmd, len(2), payload(len)
+    for (uint16_t i = 0; i < 4 + parser->rx_len; ++i) {
+        chk_incl ^= parser->rx_buf[i];
+    }
+    // Variant B (legacy): XOR over cmd, len(2), payload(len) — exclude header
+    for (uint16_t i = 1; i < 4 + parser->rx_len; ++i) {
+        chk_excl ^= parser->rx_buf[i];
+    }
+    bool header_ok = (parser->rx_buf[0] == PKT_HEADER);
+    uint8_t file_chk = parser->rx_buf[4 + parser->rx_len];
+    bool ok = header_ok && (file_chk == chk_incl || file_chk == chk_excl);
+#ifdef PROTO_DEBUG
+    // Simplified debug - removed detailed reject message to avoid infinite loop
+    if (ok && file_chk == chk_excl && file_chk != chk_incl) {
+        uart_send("PROTO: accepted legacy checksum (excluded header)\r\n");
+    }
+#endif
+    return ok;
+}
+}
+
+static void copy_packet_data(PacketParser *parser, UartPacket *pkt_out)
+{
+    pkt_out->header = parser->rx_buf[0];
+    pkt_out->cmd = parser->rx_buf[1];
+    pkt_out->len = parser->rx_len;
+    if (pkt_out->len > 0) {
+        memcpy(pkt_out->payload, &parser->rx_buf[4], pkt_out->len);
+    }
+    pkt_out->checksum = parser->rx_buf[4 + parser->rx_len];
+    pkt_out->end = parser->rx_buf[5 + parser->rx_len];
+}
+
+static void reset_parser(PacketParser *parser)
+{
+    parser->state = WAIT_HEADER;
+    parser->rx_pos = 0;
+}
+
+/* Communication Functions -------------------------------------------------*/
+
+static void send_packet_to_interface(uint8_t cmd, uint8_t *payload, uint16_t len, comm_interface_t interface)
+{
+    uint8_t buf[PKT_MAX_PACKET_SIZE];
+
+    // Build packet (2-byte length)
+    buf[0] = PKT_HEADER;
+    buf[1] = cmd;
+    buf[2] = len & 0xFF;
+    buf[3] = (len >> 8) & 0xFF;
+    if (len > 0 && payload) {
+        memcpy(&buf[4], payload, len);
+    }
+
+    // Calculate checksum
+    uint8_t chk = 0;
+    for (uint16_t i = 0; i < 4 + len; ++i) {
+        chk ^= buf[i];
+    }
+    buf[4 + len] = chk;
+    buf[5 + len] = PKT_END;
+
+    // Send to selected interface(s)
+    switch (interface) {
+        case INTERFACE_UART2:
+            HAL_UART_Transmit(&huart2, buf, 6 + len, HAL_MAX_DELAY);
+            break;
+        case INTERFACE_UART10:
+            HAL_UART_Transmit(&huart10, buf, 6 + len, HAL_MAX_DELAY);
+            break;
+        case INTERFACE_BOTH:
+            HAL_UART_Transmit(&huart2, buf, 6 + len, HAL_MAX_DELAY);
+            HAL_UART_Transmit(&huart10, buf, 6 + len, HAL_MAX_DELAY);
+            break;
+    }
+}
+
+static void uart_send_to_interface(const char *msg, comm_interface_t interface)
+{
+    switch (interface) {
+        case INTERFACE_UART2:
+            HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
+            break;
+        case INTERFACE_UART10:
+            HAL_UART_Transmit(&huart10, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
+            break;
+        case INTERFACE_BOTH:
+            HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
+            HAL_UART_Transmit(&huart10, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
+            break;
+    }
+}
+
+static void uart_send(const char *msg)
+{
+    uart_send_to_interface(msg, INTERFACE_BOTH);
+}
+
+/* Main Loop Function ------------------------------------------------------*/
+
+static void main_loop_content(void)
+{
+    static UartPacket pkt2, pkt10;
+    uint32_t now = HAL_GetTick();
+
+    // Handle heartbeat
+    if (config.heartbeat_enabled) {
+        uint32_t elapsed = now - system_state.last_heartbeat_tick;
+        if (elapsed >= DEVICE_HEARTBEAT_INTERVAL_MS || system_state.last_heartbeat_tick == 0) {
+            send_heartbeat_packet();
+            system_state.last_heartbeat_tick = now;
+        }
+    }
+
+    // Process UART2 packets
+    while (parse_packet_generic(&uart2_ringbuf, &uart2_parser, &pkt2)) {
+        char dbg[64];
+        snprintf(dbg, sizeof(dbg), "[UART2] Recv PKT: CMD=0x%02X, LEN=%d\r\n",
+                 pkt2.cmd, pkt2.len);
+        uart_send_to_interface(dbg, INTERFACE_UART2);
+        handle_command_with_interface(&pkt2, INTERFACE_UART2);
+    }
+
+    // Process UART10 packets
+    while (parse_packet_generic(&uart10_ringbuf, &uart10_parser, &pkt10)) {
+        char dbg[64];
+        snprintf(dbg, sizeof(dbg), "[WiFi] Recv PKT: CMD=0x%02X, LEN=%d\r\n",
+                 pkt10.cmd, pkt10.len);
+        uart_send_to_interface(dbg, INTERFACE_UART2);  // ✅ Send debug to UART2 only, not back to WiFi!
+        handle_command_with_interface(&pkt10, INTERFACE_UART10);
+    }
+}
+
+/* Command Processing Functions --------------------------------------------*/
+
+static void handle_command_with_interface(UartPacket *pkt, comm_interface_t source_interface)
+{
+    switch (pkt->cmd) {
+        case CMD_GET_DEVICE_READY:
+            handle_get_device_ready(source_interface);
+            break;
+
+        case CMD_SEND_SW_PARAMETERS:
+            handle_send_sw_parameters(pkt, source_interface);
+            break;
+
+        case CMD_SET_DEVICE_SETTINGS:
+            handle_set_device_settings(pkt, source_interface);
+            break;
+
+        case CMD_GET_DEVICE_SETTINGS:
+            handle_get_device_settings(source_interface);
+            break;
+
+        case CMD_DEVICE_SETTINGS:
+            // Device-to-host response; ignore if received on RX to avoid echo loops
+            uart_send_to_interface("Ignoring inbound CMD_DEVICE_SETTINGS (response)\r\n", source_interface);
+            break;
+
+        case CMD_GET_FEEDBACK_INFO:
+            handle_get_feedback_info(source_interface);
+            break;
+
+        case CMD_ENTER_BOOTLOADER:  // NEW: Handle OTA bootloader entry
+            handle_enter_bootloader(source_interface);
+            break;
+
+        case CMD_DATA_ACK:
+            // ACK received - typically no action needed
+            break;
+
+        default:
+            // Unknown command - could log for debugging
+        	 char debug_msg[48];
+        	 snprintf(debug_msg, sizeof(debug_msg), "Unknown command: 0x%02X\r\n", pkt->cmd);
+        	 uart_send_to_interface(debug_msg, source_interface);
+			 break;
+    }
+}
+
+static void handle_get_device_ready(comm_interface_t source_interface)
+{
+    config.heartbeat_enabled = false;
+    uint8_t status_payload[1] = {STATUS_READY};
+    send_packet_to_interface(CMD_DEVICE_IS_READY, status_payload, 1, source_interface);
+}
+
+static void handle_send_sw_parameters(UartPacket *pkt, comm_interface_t source_interface)
+{
+    TestInput input = {0};
+    OutputResult output = {0};
+
+    // Validate packet length
+    if (pkt->len < 1) {
+        send_data_ack_to_interface(ERR_INVALID_LEN, "Invalid packet length", source_interface);
+        return;
+    }
+
+    uint8_t element_count = pkt->payload[0];
+    if (element_count == 0) {
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Zero element count not allowed", source_interface);
+        return;
+    }
+
+    // Optional: Check against maximum capacity
+    #ifdef ELEMENT_MAX_CAPACITY
+    if (element_count > ELEMENT_MAX_CAPACITY) {
+        // Debug help: log len and first few payload bytes
+        char dbg[96];
+        snprintf(dbg, sizeof(dbg), "Element count %u > max %u; pkt.len=%u\r\n",
+                 element_count, (unsigned)ELEMENT_MAX_CAPACITY, pkt->len);
+        uart_send_to_interface(dbg, source_interface);
+        uint16_t preview = pkt->len < 16 ? pkt->len : 16;
+        uart_send_to_interface("Payload preview: ", source_interface);
+        for (uint16_t i=0;i<preview;i++){
+            char hb[6]; snprintf(hb, sizeof(hb), "%02X ", pkt->payload[i]);
+            uart_send_to_interface(hb, source_interface);
+        }
+        uart_send_to_interface("\r\n", source_interface);
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Element count exceeds maximum", source_interface);
+        return;
+    }
+    #endif
+
+    if (pkt->len != 1 + element_count * 4) {
+        send_data_ack_to_interface(ERR_LEN_MISMATCH, "Packet length mismatch", source_interface);
+        return;
+    }
+
+    // Allocate memory for the dynamic number of elements
+    if (!allocate_test_input(&input, element_count)) {
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Failed to allocate input memory", source_interface);
+        return;
+    }
+
+    // Ensure DAC sequence capacity
+    if (!ensure_dac_sequence_capacity(element_count)) {
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Failed to allocate DAC sequence", source_interface);
+        free_test_input(&input);
+        return;
+    }
+
+    // Parse and validate test input
+    input.free_fall = config.freefall;
+    input.hptf = config.hptf;
+    strncpy(input.harmonic, config.harmonic, sizeof(input.harmonic) - 1);
+    input.element_count = element_count;
+
+    bool parse_error = false;
+    for (uint8_t i = 0; i < element_count; i++) {
+        input.elements[i].symbol[0] = pkt->payload[1 + i*4];
+        input.elements[i].symbol[1] = pkt->payload[2 + i*4];
+        input.elements[i].symbol[2] = '\0';
+        input.elements[i].quantity = pkt->payload[3 + i*4] | (pkt->payload[4 + i*4] << 8);
+
+        if (input.elements[i].quantity == 0) {
+            send_data_ack_to_interface(ERR_ZERO_QUANTITY, "Zero quantity not allowed", source_interface);
+            parse_error = true;
+            break;
+        }
+    }
+
+    if (parse_error) {
+        free_test_input(&input);
+        return;
+    }
+
+    // Generate output
+    if (!generate_output(&input, &output)) {
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Failed to generate output", source_interface);
+        free_test_input(&input);
+        return;
+    }
+
+    // If a continuous SWP loop is running (boot replay or previous command), signal it to stop
+    if (swp_loop_active) {
+        swp_deferred_pending = true;
+        swp_deferred_iface = source_interface;
+        // Store a copy of the new payload for the switch-over
+        if (pkt->len <= PKT_MAX_PAYLOAD) {
+            memcpy(swp_deferred_storage, pkt->payload, pkt->len);
+            swp_deferred_pkt.len = pkt->len;
+        } else {
+            // Should not happen due to earlier validation
+            swp_deferred_pending = false;
+        }
+        system_state.stop_current_test = true; // Break the running loop ASAP
+    }
+
+    // Send ACK and start test
+    send_data_ack_to_interface(ACK_OK, NULL, source_interface);
+
+    // Persist the raw SWP payload (overwrite previous)
+    if (!swp_persist_payload(pkt->payload, pkt->len)) {
+        uart_send_to_interface("SWP: persist failed (non-fatal)\r\n", source_interface);
+    }
+
+
+    // Run continuous test until stopped
+    system_state.stop_current_test = false;
+    system_state.feedback_iteration_count = 0;
+    system_state.last_iteration.element_count = 0;
+    system_state.last_sequence_completed = false;
+    swp_loop_active = true;
+    while (!system_state.stop_current_test) {
+        HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_SET);
+        apply_output(&output);
+        HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
+
+        // Only send feedback after a FULL sequence, and respect cadence
+        if (config.feedback_auto_send_enabled && system_state.last_sequence_completed) {
+            uint32_t n = (config.feedback_cadence_n == 0) ? 1 : config.feedback_cadence_n;
+            uint32_t now = HAL_GetTick();
+            if (((system_state.feedback_iteration_count % n) == 0) &&
+                ((now - system_state.last_feedback_send_tick) >= config.feedback_min_interval_ms)) {
+                // Combine summary + per-element results in one packet
+                send_combined_feedback_info(INTERFACE_BOTH);
+                system_state.last_feedback_send_tick = now;
+                system_state.last_sequence_completed = false; // consume the completion
+            }
+        } else {
+            // If sequence not completed, do NOT send feedback
+        }
+
+        check_for_ready_command_stop();
+        // Heartbeat at end of each iteration
+        if (config.heartbeat_enabled) {
+            send_heartbeat_packet();
+        }
+        HAL_Delay(10);
+
+        // If not in continuous mode, stop after one full sequence
+        if (!config.continuous_mode && system_state.last_sequence_completed) {
+            system_state.stop_current_test = true;
+        }
+    }
+
+    HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
+
+    // Clean up memory
+    free_test_input(&input);
+    free_output_result(&output);
+
+    /* Optional: quick peek of what is stored in Flash (first 32 bytes) */
+    uart_send_to_interface("FLASH: Preview persisted settings after test...\r\n", source_interface);
+    Flash_Read(FLASH_CFG_START_ADDR, 2U);
+}
+/* Element Database Functions ----------------------------------------------*/
+
+static const ElementProfile* find_element(const char *symbol)
+{
+    for (uint8_t i = 0; i < element_db_mgr.count; i++) {
+        if (strcasecmp(element_db_mgr.table[i].symbol, symbol) == 0) {
+            return &element_db_mgr.table[i];
+        }
+    }
+    return NULL;
+}
+
+static bool ensure_element_db_capacity(uint8_t new_size)
+{
+    if (new_size <= element_db_mgr.capacity) {
+        return true;
+    }
+
+    uint8_t new_capacity = element_db_mgr.capacity ? element_db_mgr.capacity : 4;
+    while (new_capacity < new_size) {
+        new_capacity *= 2;
+    }
+
+    ElementProfile* new_table = (ElementProfile*)realloc(element_db_mgr.table,
+                                                        sizeof(ElementProfile) * new_capacity);
+    if (!new_table) {
+        return false;
+    }
+
+    element_db_mgr.table = new_table;
+    element_db_mgr.capacity = new_capacity;
+    return true;
+}
+
+/* Test Processing Functions -----------------------------------------------*/
+
+static bool generate_output(TestInput *input, OutputResult *output)
+{
+    if (!input || !output || !input->elements) return false;
+
+    // Allocate memory for output based on input element count
+    if (!allocate_output_result(output, input->element_count)) {
+        uart_send("ERR: Failed to allocate output memory\r\n");
+        return false;
+    }
+
+    float harmonic_factor = get_harmonic_multiplier(input->harmonic);
+    if (harmonic_factor <= 0) {
+        uart_send("ERR: Invalid harmonic value\r\n");
+        return false;
+    }
+
+    for (uint8_t i = 0; i < input->element_count; i++) {
+        Element *e = &input->elements[i];
+
+        if (e->quantity == 0) {
+            char msg[60];
+            snprintf(msg, sizeof(msg), "ERR: Zero quantity for element %s\r\n", e->symbol);
+            uart_send(msg);
+            return false;
+        }
+
+        const ElementProfile *profile = find_element(e->symbol);
+        if (!profile) {
+            char msg[60];
+            snprintf(msg, sizeof(msg), "ERR: Unknown element: %s\r\n", e->symbol);
+            uart_send(msg);
+            return false;
+        }
+
+        // Calculate output parameters
+        float vout = profile->vout_base * harmonic_factor;
+
+        // Duration scales with quantity: base (config.duration_ms) corresponds to quantity=100
+        // Formula: duration_ms = round(base_ms * quantity / 100)
+        uint32_t base_ms = (uint32_t)config.duration_ms;    // e.g., 7000ms by default
+        uint32_t qty = (uint32_t)e->quantity;               // 1..65535
+        uint32_t duration_ms = (base_ms * qty + 50U) / 100U; // +50 for rounding to nearest
+
+        // Clamp duration to reasonable range
+        if (duration_ms < 100U) duration_ms = 100U;           // minimum 100ms safety
+        if (duration_ms > 3600000U) duration_ms = 3600000U;   // maximum 1 hour
+
+        // Store results
+        output->vout[i] = vout;
+        output->freq[i] = profile->freq;
+        snprintf(output->duration[i], 10, "%lu", (unsigned long)duration_ms);
+        strncpy(output->element_symbols[i], e->symbol, 3);
+    }
+
+    output->count = input->element_count;
+    return true;
+}
+
+/* Replace the existing apply_output function with this enhanced version */
+static void apply_output(OutputResult *output)
+{
+    if (!output || !output->vout || !output->freq || !output->duration) {
+        uart_send("ERR: Invalid output data\r\n");
+        return;
+    }
+
+    if (config.shuffle_enabled) {
+        shuffle_sequence(output->count);
+    }
+
+    HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
+
+    // Calibrate ADC if feedback is enabled
+    if (config.feedback_enabled) {
+        calibrate_adc_if_needed();
+        uart_send_to_interface("FB: Feedback correction enabled\r\n", INTERFACE_UART2);
+    }
+
+    // Reset per-iteration snapshot
+    system_state.last_iteration.element_count = 0;
+    uint8_t processed = 0;
+    bool full_sequence_completed = true;
+
+    for (uint8_t idx = 0; idx < output->count; idx++) {
+        uint8_t i = config.shuffle_enabled ? system_state.dac_sequence[idx] : idx;
+
+        // Safety check for array bounds
+        if (i >= output->count) {
+            char msg[60];
+            snprintf(msg, sizeof(msg), "ERR: Index %d out of bounds (%d)\r\n", i, output->count);
+            uart_send_to_interface(msg, INTERFACE_UART2);
+            continue;
+        }
+
+        float vout = output->vout[i] / 2.306f; // Apply scaling factor
+
+        // Skip voltages outside DAC range
+        if (vout > 3.3f || vout < 0.0f) {
+            char msg[80];
+            snprintf(msg, sizeof(msg), "DAC OUT%d: Skipped (Voltage out of range %.3f V)\r\n",
+                     i+1, vout);
+            uart_send_to_interface(msg, INTERFACE_UART2);
+            continue;
+        }
+
+        char msg[120];
+        uint32_t final_dac_value;
+
+        if (config.feedback_enabled) {
+            FeedbackResult fb_result;
+
+            snprintf(msg, sizeof(msg),
+                     "DAC OUT%d: Target %.3f V, Duration %s ms (with feedback)\r\n",
+                     i+1, vout, output->duration[i]);
+            uart_send_to_interface(msg, INTERFACE_UART2);
+
+            // NEW: Pass element symbol (assumes OutputResult has element_symbols[i])
+            const char *element_symbol = NULL;
+            if (output->element_symbols && output->element_symbols[i]) {
+                element_symbol = output->element_symbols[i];
+            }
+
+            if (perform_voltage_feedback_correction(output->vout[i], &fb_result, element_symbol)) {
+                final_dac_value = fb_result.corrected_dac_value;
+
+                snprintf(msg, sizeof(msg),
+                         "DAC OUT%d: Corrected - Target=%.3fV, Achieved=%.3fV, DAC=%lu\r\n",
+                         i+1, fb_result.target_voltage, fb_result.measured_voltage,
+                         fb_result.corrected_dac_value);
+                uart_send_to_interface(msg, INTERFACE_UART2);
+            } else {
+                // Fallback to uncorrected value if feedback fails
+                final_dac_value = voltage_to_dac_value(vout);
+                uart_send_to_interface("FB: Using uncorrected value due to feedback failure\r\n", INTERFACE_UART2);
+            }
+            // Store element snapshot (limit 64)
+            if (idx < 64) {
+                // symbol
+                if (output->element_symbols && output->element_symbols[i]) {
+                    strncpy(system_state.last_iteration.elements[idx].symbol,
+                            output->element_symbols[i], 2);
+                } else {
+                    system_state.last_iteration.elements[idx].symbol[0] = '?';
+                    system_state.last_iteration.elements[idx].symbol[1] = '?';
+                }
+                system_state.last_iteration.elements[idx].symbol[2] = '\0';
+                system_state.last_iteration.elements[idx].target_voltage_final = output->vout[i];
+                system_state.last_iteration.elements[idx].achieved_voltage_final = fb_result.measured_voltage;
+                system_state.last_iteration.elements[idx].dac_value = (uint16_t)final_dac_value;
+                system_state.last_iteration.elements[idx].iterations = (uint8_t)(fb_result.iterations + 1);
+                system_state.last_iteration.elements[idx].converged = fb_result.converged ? 1 : 0;
+            }
+        } else {
+            // Use original method without feedback
+            final_dac_value = voltage_to_dac_value(vout);
+
+            snprintf(msg, sizeof(msg), "DAC OUT%d: %.3f V for %s ms (no feedback)\r\n",
+                     i+1, vout, output->duration[i]);
+            uart_send_to_interface(msg, INTERFACE_UART2);
+            // Store basic snapshot (no feedback)
+            if (idx < 64) {
+                if (output->element_symbols && output->element_symbols[i]) {
+                    strncpy(system_state.last_iteration.elements[idx].symbol,
+                            output->element_symbols[i], 2);
+                } else {
+                    system_state.last_iteration.elements[idx].symbol[0] = '?';
+                    system_state.last_iteration.elements[idx].symbol[1] = '?';
+                }
+                system_state.last_iteration.elements[idx].symbol[2] = '\0';
+                system_state.last_iteration.elements[idx].target_voltage_final = output->vout[i];
+                system_state.last_iteration.elements[idx].achieved_voltage_final = vout * 2.306f; // estimate final
+                system_state.last_iteration.elements[idx].dac_value = (uint16_t)final_dac_value;
+                system_state.last_iteration.elements[idx].iterations = 0;
+                system_state.last_iteration.elements[idx].converged = 0;
+            }
+        }
+
+        // Apply the final DAC value
+        HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, final_dac_value);
+
+        // Hold the output for the specified duration
+        uint32_t duration_ms = atoi(output->duration[i]);
+        uint32_t start_time = HAL_GetTick();
+
+        while ((HAL_GetTick() - start_time) < duration_ms) {
+            // Check for stop command during long durations
+            if (duration_ms > 100) { // Only check for long durations
+                check_for_ready_command_stop();
+                if (system_state.stop_current_test) {
+                    break;
+                }
+            }
+            HAL_Delay(10);
+        }
+
+        // Exit early if test was stopped
+        if (system_state.stop_current_test) {
+            full_sequence_completed = false;
+            break;
+        }
+        processed++;
+    }
+
+    HAL_DAC_Stop(&hdac1, DAC_CHANNEL_1);
+
+    // finalize snapshot count (cap to 64)
+    system_state.last_iteration.element_count = (processed > 64) ? 64 : processed;
+
+    // Completed a full SWP sequence
+    if (full_sequence_completed) {
+        system_state.feedback_iteration_count++;
+        system_state.last_sequence_completed = true;
+    }
+}
+
+/* Utility Functions -------------------------------------------------------*/
+
+static float get_harmonic_multiplier(const char *harmonic)
+{
+    if (strcasecmp(harmonic, "FULL") == 0) return 1.0f;
+    if (strcasecmp(harmonic, "HALF") == 0) return 0.5f;
+    if (strcasecmp(harmonic, "QUARTER") == 0) return 0.25f;
+    return 1.0f; // Default fallback
+}
+
+static void shuffle_sequence(uint8_t count)
+{
+    if (count == 0 || !system_state.dac_sequence) return;
+
+    // Ensure we have enough capacity
+    if (count > system_state.dac_sequence_capacity) {
+        if (!ensure_dac_sequence_capacity(count)) {
+            uart_send("ERR: Failed to expand DAC sequence for shuffling\r\n");
+            return;
+        }
+    }
+
+    for (int i = count - 1; i > 0; i--) {
+        int j = rand() % (i + 1);
+        uint8_t temp = system_state.dac_sequence[i];
+        system_state.dac_sequence[i] = system_state.dac_sequence[j];
+        system_state.dac_sequence[j] = temp;
+    }
+}
+
+static const char* harmonic_enum_to_str(uint8_t val)
+{
+    switch (val) {
+        case 1: return "HALF";
+        case 2: return "QUARTER";
+        case 0:
+        default: return "FULL";
+    }
+}
+
+static void send_heartbeat_packet(void)
+{
+    static uint32_t last_send_time = 0;
+    uint32_t now = HAL_GetTick();
+    
+    // Rate limit heartbeats
+    if ((now - last_send_time) < 100) {
+        return;
+    }
+    last_send_time = now;
+    
+    // Debug to UART2 only (USB/Serial), not WiFi
+    uart_send_to_interface("[HB] Sending heartbeat\r\n", INTERFACE_UART2);
+    uint8_t payload[8];
+    uint32_t mcu_id = ((uint32_t*)0x1FF1E800)[0]; // STM32H7 unique ID
+
+    // Pack MCU ID (4 bytes, little-endian)
+    payload[0] = (mcu_id >> 0) & 0xFF;
+    payload[1] = (mcu_id >> 8) & 0xFF;
+    payload[2] = (mcu_id >> 16) & 0xFF;
+    payload[3] = (mcu_id >> 24) & 0xFF;
+
+    payload[4] = 0x01; // HW version
+    payload[5] = 0x00; // Status (OK)
+    payload[6] = config.feedback_enabled ? 1 : 0; // Feedback enabled flag
+    payload[7] = (uint8_t)((config.feedback_tolerance * 1000.0f) + 0.5f); // Feedback tolerance
+
+    // Send full 8-byte payload (MCU ID + status info)
+    send_packet(CMD_DEVICE_ONLINE, payload, 8);
+}
+
+static void send_data_ack_to_interface(uint8_t status_code, const char *msg, comm_interface_t interface)
+{
+    uint8_t resp[33]; // 1 byte status + max 32 bytes message
+    resp[0] = status_code;
+    uint8_t msg_len = 0;
+
+    if (msg) {
+        msg_len = strlen(msg);
+        if (msg_len > 32) msg_len = 32;
+        memcpy(&resp[1], msg, msg_len);
+    }
+
+    send_packet_to_interface(CMD_DATA_ACK, resp, 1 + msg_len, interface);
+}
+
+static void send_packet(uint8_t cmd, uint8_t *payload, uint16_t len)
+{
+    send_packet_to_interface(cmd, payload, len, INTERFACE_BOTH);
+}
+
+static void check_for_ready_command_stop(void)
+{
+    static UartPacket pkt_temp2, pkt_temp10;
+
+    // Check UART2 for CMD_GET_DEVICE_READY or CMD_GET_DEVICE_SETTINGS
+    while (parse_packet_generic(&uart2_ringbuf, &uart2_parser, &pkt_temp2)) {
+        if (pkt_temp2.cmd == CMD_GET_DEVICE_READY) {
+            system_state.stop_current_test = true;
+            config.heartbeat_enabled = false;
+
+            uint8_t status_payload[1] = {STATUS_READY};
+            send_packet_to_interface(CMD_DEVICE_IS_READY, status_payload, 1, INTERFACE_UART2);
+            return;
+        }
+        else if (pkt_temp2.cmd == CMD_GET_DEVICE_SETTINGS) {
+            system_state.stop_current_test = true;
+            config.heartbeat_enabled = false;
+            HAL_Delay(50); // Let test loop stop cleanly
+            handle_get_device_settings(INTERFACE_UART2);
+            return;
+        }
+    }
+
+    // Check UART10 for CMD_GET_DEVICE_READY or CMD_GET_DEVICE_SETTINGS
+    while (parse_packet_generic(&uart10_ringbuf, &uart10_parser, &pkt_temp10)) {
+        if (pkt_temp10.cmd == CMD_GET_DEVICE_READY) {
+            system_state.stop_current_test = true;
+            config.heartbeat_enabled = false;
+
+            uint8_t status_payload[1] = {STATUS_READY};
+            send_packet_to_interface(CMD_DEVICE_IS_READY, status_payload, 1, INTERFACE_UART10);
+            return;
+        }
+        else if (pkt_temp10.cmd == CMD_GET_DEVICE_SETTINGS) {
+            system_state.stop_current_test = true;
+            config.heartbeat_enabled = false;
+            HAL_Delay(50); // Let test loop stop cleanly
+            handle_get_device_settings(INTERFACE_UART10);
+            return;
+        }
+    }
+}
+
+/* Settings Management Functions -------------------------------------------*/
+
+static void handle_set_device_settings(UartPacket *pkt, comm_interface_t source_interface)
+{
+    // Validate minimum packet length
+    if (pkt->len < 10) {
+        send_data_ack_to_interface(ERR_INVALID_LEN, "Packet too short", source_interface);
+        return;
+    }
+    
+    // Backup current settings before making changes
+    struct {
+        int freefall;
+        int hptf;
+        char harmonic[10];
+        uint16_t duration_ms;
+        bool shuffle_enabled;
+        bool heartbeat_enabled;
+        bool feedback_enabled;
+        float feedback_tolerance;
+    } backup_config;
+    
+    memcpy(&backup_config, &config, sizeof(backup_config));
+    
+    bool flash_success = true;
+    
+    // Use the variable to track flash operation success
+    if (HAL_FLASH_Unlock() != HAL_OK) {
+        uart_send("[FLASH] Failed to unlock flash\r\n");
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Flash unlock failed", source_interface);
+        return;
+    }
+
+    // Parse settings from payload
+    int16_t new_freefall = pkt->payload[0] | (pkt->payload[1] << 8);
+    int16_t new_hptf = pkt->payload[2] | (pkt->payload[3] << 8);
+    uint8_t harmonic_val = pkt->payload[4];
+    uint16_t new_duration_ms = pkt->payload[5] | (pkt->payload[6] << 8);
+    uint8_t new_element_count = pkt->payload[7];
+    uint8_t feedback_enabled = pkt->payload[8];
+    uint8_t feedback_tolerance_scaled = pkt->payload[9]; // Tolerance * 1000 (e.g., 1 = 0.001V)
+
+    // Updated validation - remove fixed limit, add reasonable bounds
+    if (new_freefall < 0 || new_hptf <= 0 || harmonic_val > 2 ||
+        new_duration_ms == 0 || new_element_count == 0 ||
+		feedback_tolerance_scaled == 0 || feedback_tolerance_scaled > 100) {
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Invalid setting values", source_interface);
+        return;
+    }
+
+    // Optional: Check against maximum capacity if defined
+    #ifdef ELEMENT_MAX_CAPACITY
+    if (new_element_count > ELEMENT_MAX_CAPACITY) {
+        send_data_ack_to_interface(ERR_INVALID_VALUE, "Element count exceeds maximum", source_interface);
+        return;
+    }
+    #endif
+
+    // Robust length/element_count handling
+    // Prefer 10-byte header layout: 10 + 11*N
+    int n_from_10 = -1;
+    if (pkt->len >= 10) {
+        int rem10 = (pkt->len - 10) % 11;
+        if (rem10 == 0) {
+            n_from_10 = (pkt->len - 10) / 11;
+        }
+    }
+    // Legacy support: 9-byte header (no explicit element_count): 9 + 11*N
+    int n_from_9 = -1;
+    if (pkt->len >= 9) {
+        int rem9 = (pkt->len - 9) % 11;
+        if (rem9 == 0) {
+            n_from_9 = (pkt->len - 9) / 11;
+        }
+    }
+
+    bool use_10_hdr = false;
+    bool use_9_hdr = false;
+    uint8_t parsed_element_count = new_element_count;
+    uint8_t *elements_ptr = NULL;
+
+    if (n_from_10 > 0) {
+        // If payload[7] doesn’t match inferred count, override and continue
+        if (parsed_element_count != (uint8_t)n_from_10) {
+            char w[96];
+            snprintf(w, sizeof(w), "WARN: element_count(%u) != inferred(%d); using inferred\r\n", parsed_element_count, n_from_10);
+            uart_send_to_interface(w, source_interface);
+            parsed_element_count = (uint8_t)n_from_10;
+        }
+        use_10_hdr = true;
+        elements_ptr = &pkt->payload[10];
+    } else if (n_from_9 > 0) {
+        // Legacy: no explicit element_count; feedback fields at [7],[8], elements start at [9]
+        use_9_hdr = true;
+        parsed_element_count = (uint8_t)n_from_9;
+        feedback_enabled = pkt->payload[7];
+        feedback_tolerance_scaled = pkt->payload[8];
+        elements_ptr = &pkt->payload[9];
+        char w[96];
+        snprintf(w, sizeof(w), "WARN: using legacy 9-byte header; inferred elements=%u\r\n", parsed_element_count);
+        uart_send_to_interface(w, source_interface);
+    } else {
+        char emsg[96];
+        snprintf(emsg, sizeof(emsg), "ERR_LEN_MISMATCH: cannot infer elements from len=%d\r\n", pkt->len);
+        uart_send_to_interface(emsg, source_interface);
+        send_data_ack_to_interface(ERR_LEN_MISMATCH, "Settings payload length mismatch", source_interface);
+        return;
+    }
+
+    // Debug: show actual vs inferred
+    {
+        char lendebug[128];
+        int expected_len = (use_10_hdr ? 10 : 9) + parsed_element_count * (3 + 4 + 4);
+        snprintf(lendebug, sizeof(lendebug), "PACKET: expected_len=%d, actual pkt->len=%d, elements=%u\r\n", 
+                 expected_len, pkt->len, parsed_element_count);
+        uart_send(lendebug);
+    }
+
+    // Update configuration
+    config.freefall = new_freefall;
+    config.hptf = new_hptf;
+    strncpy(config.harmonic, harmonic_enum_to_str(harmonic_val), sizeof(config.harmonic) - 1);
+    config.harmonic[sizeof(config.harmonic) - 1] = '\0';
+    config.duration_ms = new_duration_ms;
+    config.feedback_enabled = (feedback_enabled != 0);
+    config.feedback_tolerance = (float)feedback_tolerance_scaled / 1000.0f;
+
+    // Update element database
+    uint8_t *p = elements_ptr;
+    for (uint8_t i = 0; i < parsed_element_count; i++) {
+        char symbol[4] = {0};
+        memcpy(symbol, p, 3);
+        p += 3;
+
+        float new_vout_base;
+        memcpy(&new_vout_base, p, sizeof(float));
+        p += sizeof(float);
+
+        uint32_t new_freq = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
+        p += 4;
+
+        if (!update_or_add_element(symbol, new_vout_base, new_freq)) {
+            send_data_ack_to_interface(ERR_INVALID_VALUE, "Failed to update element DB", source_interface);
+            return;
+        }
+    }
+
+    send_data_ack_to_interface(ACK_OK, "Settings updated", source_interface);
+
+    /* Persist the received settings payload to internal Flash for durability.
+       We store a header + payload with CRC in Bank2. */
+    do {
+        if (pkt->len > 0 && pkt->len <= FLASH_SECTOR_SIZE - sizeof(SettingsHeader)) {
+            uint32_t payload_len = (uint32_t)pkt->len;
+            
+            // Debug: show actual payload length
+            char lenmsg[64];
+            snprintf(lenmsg, sizeof(lenmsg), "FLASH: About to store payload_len=%lu, pkt->len=%d\r\n", 
+                     (unsigned long)payload_len, pkt->len);
+            uart_send(lenmsg);
+            
+            uint32_t crc = crc32_compute(pkt->payload, payload_len);
+
+            SettingsHeader hdr = {
+                .magic = SETTINGS_MAGIC,
+                .version = (uint16_t)SETTINGS_VERSION,
+                .reserved = 0,
+                .payload_len = payload_len,
+                .crc32 = crc
+            };
+
+            {
+                char crcmsg[96];
+                snprintf(crcmsg, sizeof(crcmsg), "FLASH: computed CRC=0x%08lX for %lu bytes\r\n", (unsigned long)crc, (unsigned long)payload_len);
+                uart_send_to_interface(crcmsg, source_interface);
+            }
+
+            // Build a contiguous buffer: [hdr][payload][zero padding to 32B]
+            // ...existing code...
+            // Debug print: show num_words and buffer size before flash write
+            uint32_t total_len = sizeof(SettingsHeader) + payload_len;
+            uint32_t num_words = (total_len + FLASH_WORD_SIZE - 1U) / FLASH_WORD_SIZE;
+            uint32_t total_aligned = num_words * FLASH_WORD_SIZE;
+            char dbgmsg[128];
+            snprintf(dbgmsg, sizeof(dbgmsg), "[FLASH_WRITE] num_words=%lu, total_aligned=%lu, payload_len=%lu\r\n",
+                (unsigned long)num_words, (unsigned long)total_aligned, (unsigned long)payload_len);
+            uart_send(dbgmsg);
+            static uint8_t __attribute__((aligned(32))) buf[4096];
+            if (total_aligned > sizeof(buf)) {
+                uart_send_to_interface("FLASH: Buffer too small for payload\r\n", source_interface);
+                return;
+            }
+            memset(buf, 0xFF, total_aligned);  // Pre-fill with erased state
+            // Pack header
+            memcpy(buf, &hdr, sizeof(hdr));
+            // Pack payload immediately after header, no gaps
+            memcpy(buf + sizeof(hdr), pkt->payload, payload_len);
+            
+            // Verify buffer alignment
+            if (((uintptr_t)buf & (FLASH_WORD_SIZE - 1)) != 0) {
+                uart_send_to_interface("FLASH: Critical error - Buffer not aligned\r\n", source_interface);
+                return;
+            }
+            // Debug print: show buffer contents before flash write
+            uart_send("[FLASH_WRITE] Buffer before Flash_Write:\r\n");
+            for (uint32_t i = 0; i < total_aligned; i += 16) {
+                char lmsg[64];
+                snprintf(lmsg, sizeof(lmsg), "@%08lX: ", (unsigned long)(FLASH_CFG_START_ADDR + i));
+                uart_send(lmsg);
+                for (uint32_t j = 0; j < 16 && (i+j) < total_aligned; ++j) {
+                    snprintf(lmsg, sizeof(lmsg), "%02X ", buf[i+j]);
+                    uart_send(lmsg);
+                }
+                uart_send("\r\n");
+            }
+            
+            // Clear buffer and prepare data
+            // Buffer was already pre-filled and copied above; do not overwrite
+            
+            // Verify buffer alignment
+            if (((uintptr_t)buf & (FLASH_WORD_SIZE - 1)) != 0) {
+                uart_send_to_interface("FLASH: Critical error - Buffer not aligned\r\n", source_interface);
+                return;
+            }
+            uart_send("[FLASH_WRITE] Payload bytes:\r\n");
+            for (uint32_t i = 0; i < payload_len; ++i) {
+                char bmsg[16];
+                snprintf(bmsg, sizeof(bmsg), "%02X ", pkt->payload[i]);
+                uart_send(bmsg);
+                if ((i+1) % 16 == 0) uart_send("\r\n");
+            }
+            uart_send("\r\n");
+            uart_send("[FLASH_WRITE] Buffer after copy:\r\n");
+            for (uint32_t i = 0; i < total_aligned; i += 16) {
+                char lmsg[64];
+                snprintf(lmsg, sizeof(lmsg), "@%08lX: ", (unsigned long)(FLASH_CFG_START_ADDR + i));
+                uart_send(lmsg);
+                for (uint32_t j = 0; j < 16 && (i+j) < total_aligned; ++j) {
+                    snprintf(lmsg, sizeof(lmsg), "%02X ", buf[i+j]);
+                    uart_send(lmsg);
+                }
+                uart_send("\r\n");
+            }
+
+            Flash_Erase(FLASH_CFG_START_ADDR, FLASH_CFG_END_ADDR);
+            Flash_VerifyErase(FLASH_CFG_START_ADDR, FLASH_CFG_END_ADDR);
+
+            #if defined(SCB_CleanDCache_by_Addr)
+            SCB_CleanDCache_by_Addr((uint32_t*)buf, (int32_t)total_aligned);
+            #endif
+
+            // Write all words covering header and payload
+            flash_success = Flash_Write(FLASH_CFG_START_ADDR, (const uint64_t*)buf, num_words, total_len);
+
+            if (!flash_success) {
+                uart_send_to_interface("FLASH: Write operation failed\r\n", source_interface);
+                send_data_ack_to_interface(ERR_INVALID_VALUE, "Flash write failed", source_interface);
+                return;
+            }
+
+            config.heartbeat_enabled = true;
+            system_state.last_heartbeat_tick = HAL_GetTick() - DEVICE_HEARTBEAT_INTERVAL_MS;
+            send_heartbeat_packet();
+            uart_send_to_interface("READY: Heartbeat resumed\r\n", source_interface);
+            {
+                uint8_t status_payload[1] = {STATUS_READY};
+                send_packet_to_interface(CMD_DEVICE_IS_READY, status_payload, 1, source_interface);
+            }
+
+            Flash_Read(FLASH_CFG_START_ADDR, 1U);
+        }
+    } while(0);
+
+    // Resume heartbeat with fresh state
+    uart_send("[FLASH] Resetting system state\r\n");
+    
+    // Reset communication state
+    uart2_ringbuf.head = uart2_ringbuf.tail = 0;
+    uart10_ringbuf.head = uart10_ringbuf.tail = 0;
+    reset_parser(&uart2_parser);
+    reset_parser(&uart10_parser);
+    
+    // Clear any pending interrupts and restart UART
+    HAL_UART_AbortReceive_IT(&huart2);
+    HAL_UART_AbortReceive_IT(&huart10);
+    HAL_Delay(1);  // Brief delay for stability
+    HAL_UART_Receive_IT(&huart2, &uart2_ringbuf.buffer[uart2_ringbuf.head], 1);
+    HAL_UART_Receive_IT(&huart10, &uart10_ringbuf.buffer[uart10_ringbuf.head], 1);
+    
+    uart_send("[FLASH] Communication reset complete\r\n");
+    
+    // Force immediate heartbeat resume
+    config.heartbeat_enabled = true;
+    system_state.last_heartbeat_tick = 0;
+    send_heartbeat_packet();
+    
+    // Send explicit ready status
+    uint8_t status_payload[1] = {STATUS_READY};
+    send_packet_to_interface(CMD_DEVICE_IS_READY, status_payload, 1, source_interface);
+    
+    uart_send("[FLASH] System state reset complete\r\n");
+    
+    // Memory barriers to ensure all state is synchronized
+    __DSB();
+    __ISB();
+
+    /* Also emit a textual cue and a READY status packet on the same interface */
+    uart_send_to_interface("READY: Heartbeat resumed\r\n", source_interface);
+    {
+        uint8_t status_payload[1] = {STATUS_READY};
+        send_packet_to_interface(CMD_DEVICE_IS_READY, status_payload, 1, source_interface);
+    }
+}
+
+static void handle_get_device_settings(comm_interface_t source_interface)
+{
+    uint8_t resp[PKT_MAX_PAYLOAD];
+    int pos = 0;
+
+    // Debug output ONLY to UART2 (USB/Serial), never to WiFi interface
+    uart_send_to_interface("Processing CMD_GET_DEVICE_SETTINGS...\r\n", INTERFACE_UART2);
+
+    // Pack basic settings
+    resp[pos++] = (uint8_t)(config.freefall & 0xFF);
+    resp[pos++] = (uint8_t)((config.freefall >> 8) & 0xFF);
+    resp[pos++] = (uint8_t)(config.hptf & 0xFF);
+    resp[pos++] = (uint8_t)((config.hptf >> 8) & 0xFF);
+    resp[pos++] = config.feedback_enabled ? 1 : 0;
+    resp[pos++] = (uint8_t)((config.feedback_tolerance * 1000.0f) + 0.5f); // Scale and round
+
+    // Pack harmonic enum
+    uint8_t harmonic_val = 0; // FULL
+    if (strcasecmp(config.harmonic, "HALF") == 0) harmonic_val = 1;
+    else if (strcasecmp(config.harmonic, "QUARTER") == 0) harmonic_val = 2;
+    resp[pos++] = harmonic_val;
+
+    // Pack duration
+    resp[pos++] = (uint8_t)(config.duration_ms & 0xFF);
+    resp[pos++] = (uint8_t)((config.duration_ms >> 8) & 0xFF);
+
+    // Pack element count
+    resp[pos++] = element_db_mgr.count;
+
+    // Pack element data (up to available space)
+    for (uint8_t i = 0; i < element_db_mgr.count && pos < (PKT_MAX_PAYLOAD - 11); i++) {
+        // Check if we have enough space for this element
+        if (pos + 11 > PKT_MAX_PAYLOAD) break;
+
+        // Pack symbol (3 bytes)
+        memcpy(&resp[pos], element_db_mgr.table[i].symbol, 3);
+        pos += 3;
+
+        // Pack vout_base (4 bytes)
+        memcpy(&resp[pos], &element_db_mgr.table[i].vout_base, sizeof(float));
+        pos += sizeof(float);
+
+        // Pack freq (4 bytes, little-endian)
+        uint32_t freq = element_db_mgr.table[i].freq;
+        resp[pos++] = (uint8_t)(freq & 0xFF);
+        resp[pos++] = (uint8_t)((freq >> 8) & 0xFF);    
+        resp[pos++] = (uint8_t)((freq >> 16) & 0xFF);
+        resp[pos++] = (uint8_t)((freq >> 24) & 0xFF);
+    }
+
+    // Print debug information BEFORE sending (guarded)
+#ifdef VERBOSE_SETTINGS_DEBUG
+    print_device_settings_debug(resp, pos, INTERFACE_UART2);  // Debug to UART2 only
+    print_hex_payload(resp, pos, INTERFACE_UART2);  // Debug to UART2 only
+#endif
+
+    /* Also show a snapshot of all persisted settings words from Flash for debug */
+    uart_send_to_interface("FLASH: Reading persisted settings preview...\r\n", INTERFACE_UART2);
+    // Read and print enough words to cover the header + max payload
+    uint32_t max_payload_bytes = PKT_MAX_PAYLOAD;
+    uint32_t total_bytes = sizeof(SettingsHeader) + max_payload_bytes;
+    uint32_t num_words = (total_bytes + FLASH_WORD_SIZE - 1) / FLASH_WORD_SIZE;
+    Flash_Read(FLASH_CFG_START_ADDR, num_words);
+
+    // Also decode and print the persisted settings in human-readable form
+    uart_send_to_interface("FLASH: Decoded persisted settings below:\r\n", INTERFACE_UART2);
+    print_persisted_settings_decoded(INTERFACE_UART2);  // Debug to UART2 only
+
+    // Send the packet
+    send_packet_to_interface(CMD_DEVICE_SETTINGS, resp, pos, source_interface);
+
+    char debug_msg[64];
+#ifdef VERBOSE_SETTINGS_DEBUG
+    snprintf(debug_msg, sizeof(debug_msg), "CMD_DEVICE_SETTINGS sent (%d bytes)\r\n", pos);
+    uart_send_to_interface(debug_msg, INTERFACE_UART2);  // Debug to UART2 only
+#endif
+
+    config.heartbeat_enabled = true;
+}
+
+static void handle_get_feedback_info(comm_interface_t source_interface)
+{
+    // Only send the combined feedback packet (summary + per-element details)
+    uart_send_to_interface("Processing CMD_GET_FEEDBACK_INFO (combined only)...\r\n", INTERFACE_UART2);
+    send_combined_feedback_info(source_interface);
+    // Re-enable heartbeat
+    config.heartbeat_enabled = true;
+}
+
+/* Build and send combined feedback info (summary + per-element results) */
+static void send_combined_feedback_info(comm_interface_t source_interface)
+{
+    uint8_t resp[PKT_MAX_PAYLOAD];
+    int pos = 0;
+
+    // 1) Pack the same summary as handle_get_feedback_info (47 bytes)
+    resp[pos++] = config.feedback_enabled ? 1 : 0;
+    memcpy(&resp[pos], &config.feedback_tolerance, sizeof(float)); pos += sizeof(float);
+    uint8_t correction_factor_scaled = (uint8_t)(FEEDBACK_CORRECTION_FACTOR * 100.0f + 0.5f);
+    resp[pos++] = correction_factor_scaled;
+    resp[pos++] = FEEDBACK_MAX_ITERATIONS;
+    uint16_t settle_delay = FEEDBACK_SETTLE_DELAY_MS;
+    resp[pos++] = (uint8_t)(settle_delay & 0xFF);
+    resp[pos++] = (uint8_t)((settle_delay >> 8) & 0xFF);
+    memcpy(&resp[pos], &system_state.feedback_stats.total_corrections, sizeof(uint32_t)); pos += sizeof(uint32_t);
+    memcpy(&resp[pos], &system_state.feedback_stats.successful_corrections, sizeof(uint32_t)); pos += sizeof(uint32_t);
+    memcpy(&resp[pos], &system_state.feedback_stats.failed_corrections, sizeof(uint32_t)); pos += sizeof(uint32_t);
+    memcpy(&resp[pos], &system_state.feedback_stats.total_iterations, sizeof(uint32_t)); pos += sizeof(uint32_t);
+    memcpy(&resp[pos], &system_state.feedback_stats.avg_error_before_correction, sizeof(float)); pos += sizeof(float);
+    memcpy(&resp[pos], &system_state.feedback_stats.avg_error_after_correction, sizeof(float)); pos += sizeof(float);
+    float adc_vref = ADC_VREF; memcpy(&resp[pos], &adc_vref, sizeof(float)); pos += sizeof(float);
+    uint32_t adc_res = ADC_RESOLUTION; resp[pos++] = (uint8_t)(adc_res & 0xFF); resp[pos++] = (uint8_t)((adc_res >> 8) & 0xFF);
+    uint16_t dac_res = DAC_RESOLUTION; resp[pos++] = (uint8_t)(dac_res & 0xFF); resp[pos++] = (uint8_t)((dac_res >> 8) & 0xFF);
+    memcpy(&resp[pos], &last_target_voltage_global, sizeof(float)); pos += sizeof(float);
+    uint16_t success_rate_percent = 0;
+    if (system_state.feedback_stats.total_corrections > 0) {
+        success_rate_percent = (uint16_t)(
+            ((float)system_state.feedback_stats.successful_corrections /
+             (float)system_state.feedback_stats.total_corrections) * 10000.0f + 0.5f);
+    }
+    resp[pos++] = (uint8_t)(success_rate_percent & 0xFF);
+    resp[pos++] = (uint8_t)((success_rate_percent >> 8) & 0xFF);
+
+    // 2) Append per-element results from last_iteration
+    // Layout: [count:1]
+    // Then repeated entries: [sym0:1][sym1:1][target:4][achieved:4][dac_le:2][iters:1][conv:1]
+    uint8_t count = system_state.last_iteration.element_count;
+    if (pos + 1 > PKT_MAX_PAYLOAD) count = 0; // no room
+    resp[pos++] = count;
+    for (uint8_t i = 0; i < count; i++) {
+        if (pos + 1 + 1 + 4 + 4 + 2 + 1 + 1 > PKT_MAX_PAYLOAD) { break; }
+        resp[pos++] = (uint8_t)system_state.last_iteration.elements[i].symbol[0];
+        resp[pos++] = (uint8_t)system_state.last_iteration.elements[i].symbol[1];
+        memcpy(&resp[pos], &system_state.last_iteration.elements[i].target_voltage_final, sizeof(float)); pos += sizeof(float);
+        memcpy(&resp[pos], &system_state.last_iteration.elements[i].achieved_voltage_final, sizeof(float)); pos += sizeof(float);
+        uint16_t dac_le = system_state.last_iteration.elements[i].dac_value;
+        resp[pos++] = (uint8_t)(dac_le & 0xFF);
+        resp[pos++] = (uint8_t)((dac_le >> 8) & 0xFF);
+        resp[pos++] = system_state.last_iteration.elements[i].iterations;
+        resp[pos++] = system_state.last_iteration.elements[i].converged;
+    }
+
+    // Diagnostics (hex dump) - ONLY to UART2 (debug interface), not WiFi
+#ifdef VERBOSE_SETTINGS_DEBUG
+    print_hex_payload(resp, pos, INTERFACE_UART2);
+#endif
+    send_packet_to_interface(CMD_FEEDBACK_INFO, resp, pos, source_interface);
+}
+//static void handle_get_detailed_feedback(comm_interface_t source_interface)
+//{
+//    uint8_t resp[PKT_MAX_PAYLOAD];
+//    int pos = 0;
+//
+//    // Pack number of corrections in history
+//    resp[pos++] = correction_tracker.history_count;
+//
+//    // Pack each correction history entry
+//    for (uint8_t i = 0; i < correction_tracker.history_count && pos < PKT_MAX_PAYLOAD - 20; i++) {
+//        uint8_t idx = (correction_tracker.history_index - correction_tracker.history_count + i + MAX_CORRECTION_HISTORY) % MAX_CORRECTION_HISTORY;
+//        FeedbackResult *hist = &correction_tracker.history[idx];
+//
+//        // Pack element symbol (2 bytes)
+//        resp[pos++] = hist->element_symbol[0];
+//        resp[pos++] = hist->element_symbol[1];
+//
+//        // Pack target voltage (4 bytes)
+//        memcpy(&resp[pos], &hist->target_voltage, sizeof(float));
+//        pos += sizeof(float);
+//
+//        // Pack final achieved voltage (4 bytes)
+//        memcpy(&resp[pos], &hist->measured_voltage, sizeof(float));
+//        pos += sizeof(float);
+//
+//        // Pack number of iterations (1 byte)
+//        resp[pos++] = hist->iterations + 1;
+//
+//        // Pack each iteration's data
+//        for (uint8_t j = 0; j <= hist->iterations && j < FEEDBACK_MAX_ITERATIONS; j++) {
+//            // Pack DAC value (2 bytes - compressed from uint32_t)
+//            uint16_t dac_compressed = (uint16_t)(hist->dac_steps[j] >> 4); // Compress 12-bit DAC to fit
+//            resp[pos++] = dac_compressed & 0xFF;
+//            resp[pos++] = (dac_compressed >> 8) & 0xFF;
+//
+//            // Pack measured voltage (2 bytes - scaled to millivolts)
+//            uint16_t mv = (uint16_t)(hist->measured_steps[j] * 1000.0f + 0.5f);
+//            resp[pos++] = mv & 0xFF;
+//            resp[pos++] = (mv >> 8) & 0xFF;
+//
+//            if (pos >= PKT_MAX_PAYLOAD - 4) break; // Prevent overflow
+//        }
+//
+//        if (pos >= PKT_MAX_PAYLOAD - 20) break; // Leave room for more data
+//    }
+//
+//    send_packet_to_interface(CMD_DETAILED_FEEDBACK, resp, pos, source_interface);
+//}
+static bool update_or_add_element(const char *symbol, float vout_base, uint32_t freq)
+{
+    // Search for existing element
+    for (uint8_t i = 0; i < element_db_mgr.count; i++) {
+        if (strcasecmp(element_db_mgr.table[i].symbol, symbol) == 0) {
+            // Update existing element
+            element_db_mgr.table[i].vout_base = vout_base;
+            element_db_mgr.table[i].freq = freq;
+            return true;
+        }
+    }
+
+    // Add new element
+    if (!ensure_element_db_capacity(element_db_mgr.count + 1)) {
+        return false;
+    }
+
+    strncpy(element_db_mgr.table[element_db_mgr.count].symbol, symbol, 3);
+    element_db_mgr.table[element_db_mgr.count].symbol[2] = '\0'; // Ensure null termination
+    element_db_mgr.table[element_db_mgr.count].vout_base = vout_base;
+    element_db_mgr.table[element_db_mgr.count].freq = freq;
+    element_db_mgr.count++;
+
+    return true;
+}
+
+/* Memory management functions for dynamic arrays */
+/* Allocate memory for TestInput elements */
+static bool allocate_test_input(TestInput *input, uint8_t element_count)
+{
+    if (!input || element_count == 0) return false;
+
+    // Free existing memory if any
+    free_test_input(input);
+
+    // Allocate new memory
+    input->elements = (Element*)malloc(sizeof(Element) * element_count);
+    if (!input->elements) {
+        return false;
+    }
+
+    input->element_capacity = element_count;
+    input->element_count = 0; // Will be set when elements are added
+
+    // Initialize elements
+    memset(input->elements, 0, sizeof(Element) * element_count);
+
+    return true;
+}
+
+/* Free TestInput memory */
+static void free_test_input(TestInput *input)
+{
+    if (!input) return;
+
+    if (input->elements) {
+        free(input->elements);
+        input->elements = NULL;
+    }
+    input->element_capacity = 0;
+    input->element_count = 0;
+}
+
+/* Allocate memory for OutputResult */
+static bool allocate_output_result(OutputResult *output, uint8_t element_count)
+{
+    if (!output || element_count == 0) return false;
+
+    // Free existing memory if any
+    free_output_result(output);
+
+    // Allocate arrays
+    output->vout = (float*)malloc(sizeof(float) * element_count);
+    output->freq = (uint32_t*)malloc(sizeof(uint32_t) * element_count);
+    output->duration = (char**)malloc(sizeof(char*) * element_count);
+    output->element_symbols = (char**)malloc(sizeof(char*) * element_count);  // Allocate memory for element_symbols
+
+    if (!output->vout || !output->freq || !output->duration || !output->element_symbols) {
+        free_output_result(output); // Clean up partial allocation
+        return false;
+    }
+
+    // Allocate duration strings
+    for (uint8_t i = 0; i < element_count; i++) {
+        output->duration[i] = (char*)malloc(10); // 10 chars as in original
+        if (!output->duration[i]) {
+            // Clean up partial allocation
+            for (uint8_t j = 0; j < i; j++) {
+                free(output->duration[j]);
+            }
+            free_output_result(output);
+            return false;
+        }
+        memset(output->duration[i], 0, 10);
+    }
+
+    // Allocate element symbol strings
+    for (uint8_t i = 0; i < element_count; i++) {
+        output->element_symbols[i] = (char*)malloc(3); // 3 chars for symbol
+        if (!output->element_symbols[i]) {
+            // Clean up partial allocation
+            for (uint8_t j = 0; j < i; j++) {
+                free(output->element_symbols[j]);
+            }
+            free_output_result(output);
+            return false;
+        }
+        memset(output->element_symbols[i], 0, 3);
+    }
+
+    output->capacity = element_count;
+    output->count = 0;
+
+    // Initialize arrays
+    memset(output->vout, 0, sizeof(float) * element_count);
+    memset(output->freq, 0, sizeof(uint32_t) * element_count);
+
+    return true;
+}
+
+
+/* Free OutputResult memory */
+static void free_output_result(OutputResult *output)
+{
+    if (!output) return;
+
+    if (output->duration) {
+        for (uint8_t i = 0; i < output->capacity; i++) {
+            if (output->duration[i]) {
+                free(output->duration[i]);
+            }
+        }
+        free(output->duration);
+        output->duration = NULL;
+    }
+
+    if (output->element_symbols) {
+        for (uint8_t i = 0; i < output->capacity; i++) {
+            if (output->element_symbols[i]) {
+                free(output->element_symbols[i]);
+            }
+        }
+        free(output->element_symbols);
+        output->element_symbols = NULL;
+    }
+
+    if (output->vout) {
+        free(output->vout);
+        output->vout = NULL;
+    }
+
+    if (output->freq) {
+        free(output->freq);
+        output->freq = NULL;
+    }
+
+    output->capacity = 0;
+    output->count = 0;
+}
+
+
+/* Ensure DAC sequence has enough capacity */
+static bool ensure_dac_sequence_capacity(uint8_t required_size)
+{
+    if (system_state.dac_sequence_capacity >= required_size) {
+        return true; // Already have enough capacity
+    }
+
+    // Reallocate with new size
+    uint8_t *new_sequence = (uint8_t*)realloc(system_state.dac_sequence,
+                                              sizeof(uint8_t) * required_size);
+    if (!new_sequence) {
+        return false;
+    }
+
+    // Initialize new elements
+    for (uint8_t i = system_state.dac_sequence_capacity; i < required_size; i++) {
+        new_sequence[i] = i;
+    }
+
+    system_state.dac_sequence = new_sequence;
+    system_state.dac_sequence_capacity = required_size;
+
+    return true;
+}
+
+/* ADC reading and conversion functions ---------------------------------------------*/
+static float read_adc_voltage(void)
+{
+    uint32_t adc_value = 0;
+    const uint8_t num_samples = 4; // Average multiple readings for better accuracy
+
+    // Take multiple samples and average them
+    for (uint8_t i = 0; i < num_samples; i++) {
+        HAL_ADC_Start(&hadc1);
+        if (HAL_ADC_PollForConversion(&hadc1, HAL_MAX_DELAY) == HAL_OK) {
+            adc_value += HAL_ADC_GetValue(&hadc1);
+        }
+        HAL_ADC_Stop(&hadc1);
+        HAL_Delay(1); // Small delay between samples
+    }
+
+    adc_value /= num_samples; // Average the samples
+
+    // Convert ADC value to voltage
+    float voltage = ((float)adc_value / (float)ADC_RESOLUTION) * ADC_VREF;
+
+    return voltage;
+}
+
+static bool calibrate_adc_if_needed(void)
+{
+            // Safe fallback: Some packs map calibration enums to LL macros that may be missing in headers.
+            // We skip explicit calibration to avoid undefined identifiers and do a short settle instead.
+            if (HAL_ADC_Start(&hadc1) == HAL_OK) {
+                    (void)HAL_ADC_PollForConversion(&hadc1, 10);
+                    HAL_ADC_Stop(&hadc1);
+            }
+            return true;
+}
+
+static uint32_t voltage_to_dac_value(float voltage)
+{
+    // Convert voltage to DAC value
+    uint32_t dac_val = (uint32_t)((voltage / 3.3f) * (DAC_RESOLUTION - 1) + 0.5f);
+    if (dac_val >= DAC_RESOLUTION) dac_val = DAC_RESOLUTION - 1;
+    return dac_val;
+}
+
+static float dac_value_to_voltage(uint32_t dac_value)
+{
+    // Convert DAC value back to voltage
+    return ((float)dac_value / (float)(DAC_RESOLUTION - 1)) * 3.3f;
+}
+
+/* Feedback correction algorithm -------------------------------------------------------*/
+static bool perform_voltage_feedback_correction(float target_voltage, FeedbackResult *result, const char* element_symbol)
+{
+    // The target_voltage here is the FINAL, amplified voltage (e.g., 2.95V)
+    // The DAC needs to output a scaled-down voltage to achieve this.
+    float dac_target_voltage = target_voltage / 2.306f;
+
+    last_target_voltage_global = target_voltage;
+
+    if (!result || dac_target_voltage < 0.0f || dac_target_voltage > 3.3f) {
+        return false;
+    }
+
+    // Initialize result structure
+    memset(result, 0, sizeof(FeedbackResult));
+    result->target_voltage = target_voltage;
+    result->dac_value = voltage_to_dac_value(dac_target_voltage);
+    result->corrected_dac_value = result->dac_value;
+
+    if (element_symbol) {
+        strncpy(result->element_symbol, element_symbol, 2);
+        result->element_symbol[2] = '\0';
+    }
+    result->timestamp = HAL_GetTick();
+
+    char debug_msg[120];
+    snprintf(debug_msg, sizeof(debug_msg),
+             "FB: Target (Final)=%.3fV, DAC Target=%.3fV, Initial DAC=%lu\r\n",
+             target_voltage, dac_target_voltage, result->dac_value);
+    uart_send_to_interface(debug_msg, INTERFACE_UART2);
+
+    // Initial DAC setting for the first measurement
+    HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, result->dac_value);
+    HAL_Delay(FEEDBACK_SETTLE_DELAY_MS);
+
+    // Measure initial performance
+    float initial_measured_adc_voltage = read_adc_voltage();
+    // NEW CONVERSION: ADC measures after amplifier and divider
+    // ADC_voltage = (DAC_voltage × 2.306) / 3.12 = DAC_voltage × 0.739
+    // Therefore: Final_voltage = ADC_voltage × (3.12/0.739) = ADC_voltage × 4.224
+    float initial_measured_final_voltage = initial_measured_adc_voltage * 4.224f;
+    float initial_error = target_voltage - initial_measured_final_voltage;
+
+    snprintf(debug_msg, sizeof(debug_msg),
+             "FB: Initial ADC=%.3fV, Calculated Final=%.3fV, Error=%.3fV\r\n",
+             initial_measured_adc_voltage, initial_measured_final_voltage, initial_error);
+    uart_send_to_interface(debug_msg, INTERFACE_UART2);
+
+    for (result->iterations = 0; result->iterations < FEEDBACK_MAX_ITERATIONS; result->iterations++) {
+        HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, result->corrected_dac_value);
+        HAL_Delay(FEEDBACK_SETTLE_DELAY_MS);
+
+        float measured_adc_voltage = read_adc_voltage();
+
+        // CRITICAL FIX: Convert ADC reading to final voltage domain
+        // Since ADC measures after 2.306x amplifier and 3.12 voltage divider:
+        // Final_voltage = ADC_voltage × (3.12/0.739) = ADC_voltage × 4.224
+        result->measured_voltage = measured_adc_voltage * 4.224f;
+
+        result->measured_steps[result->iterations] = result->measured_voltage;
+        result->dac_steps[result->iterations] = result->corrected_dac_value;
+
+        // Calculate error in the final voltage domain
+        float error = target_voltage - result->measured_voltage;
+        result->correction_steps[result->iterations] = error;
+        float abs_error = (error < 0) ? -error : error;
+
+        snprintf(debug_msg, sizeof(debug_msg),
+                 "FB Iter%d: ADC=%.3fV, Final=%.3fV, Error=%.3fV, DAC=%lu\r\n",
+                 result->iterations + 1, measured_adc_voltage, result->measured_voltage,
+                 error, result->corrected_dac_value);
+        uart_send_to_interface(debug_msg, INTERFACE_UART2);
+
+        if (abs_error <= config.feedback_tolerance) {
+            result->converged = true;
+            snprintf(debug_msg, sizeof(debug_msg),
+                     "FB: Converged in %d iterations (Error=%.4fV)\r\n",
+                     result->iterations + 1, abs_error);
+            uart_send_to_interface(debug_msg, INTERFACE_UART2);
+            break;
+        }
+
+        // Calculate DAC correction
+        // Since error is in final voltage domain, convert to DAC domain for correction
+        float dac_current_voltage = dac_value_to_voltage(result->corrected_dac_value);
+
+        // Error in final domain needs to be scaled down to DAC domain
+        // DAC_correction = Final_error / 2.306 (since DAC gets amplified by 2.306)
+        float dac_voltage_correction = (error / 2.306f) * FEEDBACK_CORRECTION_FACTOR;
+        float new_dac_voltage = dac_current_voltage + dac_voltage_correction;
+
+        // Clamp DAC voltage to valid range
+        if (new_dac_voltage < 0.0f) new_dac_voltage = 0.0f;
+        if (new_dac_voltage > 3.3f) new_dac_voltage = 3.3f;
+
+        uint32_t new_dac_value = voltage_to_dac_value(new_dac_voltage);
+
+        // Limit maximum change per iteration for stability
+        int32_t dac_change = (int32_t)new_dac_value - (int32_t)result->corrected_dac_value;
+        int32_t max_change = DAC_RESOLUTION / 20;  // 5% max change per iteration
+
+        if (dac_change > max_change) dac_change = max_change;
+        else if (dac_change < -max_change) dac_change = -max_change;
+
+        result->corrected_dac_value = (uint32_t)((int32_t)result->corrected_dac_value + dac_change);
+
+        if (result->corrected_dac_value >= DAC_RESOLUTION) {
+            result->corrected_dac_value = DAC_RESOLUTION - 1;
+        }
+
+        snprintf(debug_msg, sizeof(debug_msg),
+                 "FB: DAC correction: %.3fV -> %.3fV (change=%ld)\r\n",
+                 dac_current_voltage, new_dac_voltage, dac_change);
+        uart_send_to_interface(debug_msg, INTERFACE_UART2);
+    }
+
+    if (!result->converged) {
+        snprintf(debug_msg, sizeof(debug_msg),
+                 "FB: Failed to converge after %d iterations (Final Error=%.4fV)\r\n",
+                 FEEDBACK_MAX_ITERATIONS, target_voltage - result->measured_voltage);
+               uart_send_to_interface(debug_msg, INTERFACE_UART2);
+    }
+
+    // Update statistics
+    system_state.feedback_stats.total_corrections++;
+    system_state.feedback_stats.total_iterations += (result->iterations + 1);
+
+    float final_error = target_voltage - result->measured_voltage;
+
+    system_state.feedback_stats.avg_error_before_correction =
+        (system_state.feedback_stats.avg_error_before_correction *
+         (system_state.feedback_stats.total_corrections - 1) +
+         (initial_error < 0 ? -initial_error : initial_error)) /
+        system_state.feedback_stats.total_corrections;
+
+    system_state.feedback_stats.avg_error_after_correction =
+        (system_state.feedback_stats.avg_error_after_correction *
+         (system_state.feedback_stats.total_corrections - 1) +
+         (final_error < 0 ? -final_error : final_error)) /
+        system_state.feedback_stats.total_corrections;
+
+    if (result->converged) {
+        system_state.feedback_stats.successful_corrections++;
+    } else {
+        system_state.feedback_stats.failed_corrections++;
+    }
+
+    store_correction_in_history(result);
+
+    return result->converged;
+}
+static void store_correction_in_history(FeedbackResult *result)
+{
+    // Copy result to history buffer (circular buffer)
+    memcpy(&correction_tracker.history[correction_tracker.history_index],
+           result, sizeof(FeedbackResult));
+
+    correction_tracker.history_index = (correction_tracker.history_index + 1) % MAX_CORRECTION_HISTORY;
+
+    if (correction_tracker.history_count < MAX_CORRECTION_HISTORY) {
+        correction_tracker.history_count++;
+    }
+}
+
+/*static void send_auto_feedback_summary(comm_interface_t source_interface)
+{
+    uint8_t resp[47]; // Same size as original CMD_FEEDBACK_INFO
+    int pos = 0;
+
+    // Pack feedback configuration
+    resp[pos++] = config.feedback_enabled ? 1 : 0;
+
+    // Pack feedback tolerance (float)
+    memcpy(&resp[pos], &config.feedback_tolerance, sizeof(float));
+    pos += sizeof(float);
+
+    // Pack correction factor as scaled value (0-100)
+    uint8_t correction_factor_scaled = (uint8_t)(FEEDBACK_CORRECTION_FACTOR * 100.0f + 0.5f);
+    resp[pos++] = correction_factor_scaled;
+
+    // Pack max iterations
+    resp[pos++] = FEEDBACK_MAX_ITERATIONS;
+
+    // Pack settle delay (2 bytes)
+    uint16_t settle_delay = FEEDBACK_SETTLE_DELAY_MS;
+    resp[pos++] = (uint8_t)(settle_delay & 0xFF);
+    resp[pos++] = (uint8_t)((settle_delay >> 8) & 0xFF);
+
+    // Pack statistics (all uint32_t values)
+    memcpy(&resp[pos], &system_state.feedback_stats.total_corrections, sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+
+    memcpy(&resp[pos], &system_state.feedback_stats.successful_corrections, sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+
+    memcpy(&resp[pos], &system_state.feedback_stats.failed_corrections, sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+
+    memcpy(&resp[pos], &system_state.feedback_stats.total_iterations, sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+
+    // Pack average errors (float values)
+    memcpy(&resp[pos], &system_state.feedback_stats.avg_error_before_correction, sizeof(float));
+    pos += sizeof(float);
+
+    memcpy(&resp[pos], &system_state.feedback_stats.avg_error_after_correction, sizeof(float));
+    pos += sizeof(float);
+
+    // Pack hardware configuration
+    float adc_vref = ADC_VREF;
+    memcpy(&resp[pos], &adc_vref, sizeof(float));
+    pos += sizeof(float);
+
+    uint32_t adc_res = ADC_RESOLUTION;
+    resp[pos++] = (uint8_t)(adc_res & 0xFF);
+    resp[pos++] = (uint8_t)((adc_res >> 8) & 0xFF);
+
+    uint16_t dac_res = DAC_RESOLUTION;
+    resp[pos++] = (uint8_t)(dac_res & 0xFF);
+    resp[pos++] = (uint8_t)((dac_res >> 8) & 0xFF);
+
+    // Pack last target voltage
+    memcpy(&resp[pos], &last_target_voltage_global, sizeof(float));
+    pos += sizeof(float);
+
+    // Send the packet with new command code
+    send_packet_to_interface(CMD_AUTO_FEEDBACK_SUMMARY, resp, pos, source_interface);
+}
+
+static void send_auto_feedback_details(comm_interface_t source_interface)
+{
+    uint8_t resp[PKT_MAX_PAYLOAD];
+    int pos = 0;
+
+    // Pack number of corrections in history
+    resp[pos++] = correction_tracker.history_count;
+
+    // Pack each correction history entry
+    for (uint8_t i = 0; i < correction_tracker.history_count && pos < PKT_MAX_PAYLOAD - 20; i++) {
+        uint8_t idx = (correction_tracker.history_index - correction_tracker.history_count + i + MAX_CORRECTION_HISTORY) % MAX_CORRECTION_HISTORY;
+        FeedbackResult *hist = &correction_tracker.history[idx];
+
+        // Pack element symbol (2 bytes)
+        resp[pos++] = hist->element_symbol[0];
+        resp[pos++] = hist->element_symbol[1];
+
+        // Pack target voltage (4 bytes)
+        memcpy(&resp[pos], &hist->target_voltage, sizeof(float));
+        pos += sizeof(float);
+
+        // Pack final achieved voltage (4 bytes)
+        memcpy(&resp[pos], &hist->measured_voltage, sizeof(float));
+        pos += sizeof(float);
+
+        // Pack number of iterations (1 byte)
+        resp[pos++] = hist->iterations + 1;
+
+        // Pack each iteration's data
+        for (uint8_t j = 0; j <= hist->iterations && j < FEEDBACK_MAX_ITERATIONS; j++) {
+            // Pack DAC value (2 bytes - compressed from uint32_t)
+            uint16_t dac_compressed = (uint16_t)(hist->dac_steps[j] >> 4);
+            resp[pos++] = dac_compressed & 0xFF;
+            resp[pos++] = (dac_compressed >> 8) & 0xFF;
+
+            // Pack measured voltage (2 bytes - scaled to millivolts)
+            uint16_t mv = (uint16_t)(hist->measured_steps[j] * 1000.0f + 0.5f);
+            resp[pos++] = mv & 0xFF;
+            resp[pos++] = (mv >> 8) & 0xFF;
+
+            if (pos >= PKT_MAX_PAYLOAD - 4) break;
+        }
+
+        if (pos >= PKT_MAX_PAYLOAD - 20) break;
+    }
+
+    // Send the packet with new command code
+    send_packet_to_interface(CMD_AUTO_FEEDBACK_DETAILS, resp, pos, source_interface);
+}
+*/
+
+/**
+ * @brief Print debug information for CMD_DEVICE_SETTINGS payload
+ */
+static void print_device_settings_debug(uint8_t *payload, uint16_t len, comm_interface_t interface)
+{
+    char debug_msg[128];
+    int pos = 0;
+
+    snprintf(debug_msg, sizeof(debug_msg), "=== CMD_DEVICE_SETTINGS DEBUG (len=%d) ===\r\n", len);
+    uart_send_to_interface(debug_msg, interface);
+
+    if (len < 9) {
+        uart_send_to_interface("ERROR: Payload too short for device settings\r\n", interface);
+        return;
+    }
+
+    // Parse and print basic settings
+    int16_t freefall = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+    int16_t hptf = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+    uint8_t feedback_enabled = payload[pos++];
+    uint8_t feedback_tolerance_scaled = payload[pos++];
+    uint8_t harmonic_val = payload[pos++];
+    uint16_t duration_ms = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+    uint8_t element_count = payload[pos++];
+
+    snprintf(debug_msg, sizeof(debug_msg), "Freefall: %d\r\n", freefall);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "HPTF: %d\r\n", hptf);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Feedback Enabled: %s\r\n", feedback_enabled ? "YES" : "NO");
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Feedback Tolerance: %.3f V\r\n",
+             (float)feedback_tolerance_scaled / 1000.0f);
+    uart_send_to_interface(debug_msg, interface);
+
+    const char* harmonic_str = "UNKNOWN";
+    switch(harmonic_val) {
+        case 0: harmonic_str = "FULL"; break;
+        case 1: harmonic_str = "HALF"; break;
+        case 2: harmonic_str = "QUARTER"; break;
+    }
+    snprintf(debug_msg, sizeof(debug_msg), "Harmonic: %s (%d)\r\n", harmonic_str, harmonic_val);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Duration: %d ms\r\n", duration_ms);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Element Count: %d\r\n", element_count);
+    uart_send_to_interface(debug_msg, interface);
+
+    // Print element data if available
+    for (uint8_t i = 0; i < element_count && pos < (len - 11); i++) {
+        if (pos + 11 > len) break;
+
+        char symbol[4] = {0};
+        memcpy(symbol, &payload[pos], 3);
+        pos += 3;
+
+        float vout_base;
+        memcpy(&vout_base, &payload[pos], sizeof(float));
+        pos += sizeof(float);
+
+        uint32_t freq = payload[pos] | (payload[pos+1] << 8) |
+                       (payload[pos+2] << 16) | (payload[pos+3] << 24);
+        pos += 4;
+
+        snprintf(debug_msg, sizeof(debug_msg), "Element[%d]: %s, Vout=%.3f V, Freq=%lu Hz\r\n",
+                 i, symbol, vout_base, freq);
+        uart_send_to_interface(debug_msg, interface);
+    }
+
+    uart_send_to_interface("=== END DEVICE_SETTINGS DEBUG ===\r\n", interface);
+}
+
+/**
+ * @brief Print debug information for CMD_FEEDBACK_INFO payload
+ */
+static void print_feedback_info_debug(uint8_t *payload, uint16_t len, comm_interface_t interface)
+{
+    char debug_msg[128];
+    int pos = 0;
+
+    snprintf(debug_msg, sizeof(debug_msg), "=== CMD_FEEDBACK_INFO DEBUG (len=%d) ===\r\n", len);
+    uart_send_to_interface(debug_msg, interface);
+
+    if (len < 47) {
+        snprintf(debug_msg, sizeof(debug_msg), "ERROR: Payload too short for feedback info (expected 47, got %d)\r\n", len);
+        uart_send_to_interface(debug_msg, interface);
+        return;
+    }
+
+    // Parse feedback configuration
+    uint8_t feedback_enabled = payload[pos++];
+
+    float feedback_tolerance;
+    memcpy(&feedback_tolerance, &payload[pos], sizeof(float));
+    pos += sizeof(float);
+
+    uint8_t correction_factor_scaled = payload[pos++];
+    uint8_t max_iterations = payload[pos++];
+
+    uint16_t settle_delay = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+
+    // Parse statistics
+    uint32_t total_corrections, successful_corrections, failed_corrections, total_iterations;
+    memcpy(&total_corrections, &payload[pos], sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+    memcpy(&successful_corrections, &payload[pos], sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+    memcpy(&failed_corrections, &payload[pos], sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+    memcpy(&total_iterations, &payload[pos], sizeof(uint32_t));
+    pos += sizeof(uint32_t);
+
+    float avg_error_before, avg_error_after;
+    memcpy(&avg_error_before, &payload[pos], sizeof(float));
+    pos += sizeof(float);
+    memcpy(&avg_error_after, &payload[pos], sizeof(float));
+    pos += sizeof(float);
+
+    // Parse hardware config
+    float adc_vref;
+    memcpy(&adc_vref, &payload[pos], sizeof(float));
+    pos += sizeof(float);
+
+    uint16_t adc_res = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+    uint16_t dac_res = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+
+    float last_target_voltage;
+    memcpy(&last_target_voltage, &payload[pos], sizeof(float));
+    pos += sizeof(float);
+
+    uint16_t success_rate_percent = payload[pos] | (payload[pos+1] << 8);
+    pos += 2;
+
+    // Print all the information
+    snprintf(debug_msg, sizeof(debug_msg), "Feedback Enabled: %s\r\n", feedback_enabled ? "YES" : "NO");
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Feedback Tolerance: %.3f V\r\n", feedback_tolerance);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Correction Factor: %.2f%% (scaled: %d)\r\n",
+             (float)correction_factor_scaled / 100.0f * 100.0f, correction_factor_scaled);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Max Iterations: %d\r\n", max_iterations);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Settle Delay: %d ms\r\n", settle_delay);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Total Corrections: %lu\r\n", total_corrections);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Successful: %lu\r\n", successful_corrections);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Failed: %lu\r\n", failed_corrections);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Total Iterations: %lu\r\n", total_iterations);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Avg Error Before: %.4f V\r\n", avg_error_before);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Avg Error After: %.4f V\r\n", avg_error_after);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "ADC Vref: %.1f V\r\n", adc_vref);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "ADC Resolution: %d\r\n", adc_res);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "DAC Resolution: %d\r\n", dac_res);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Last Target Voltage: %.3f V\r\n", last_target_voltage);
+    uart_send_to_interface(debug_msg, interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "Success Rate: %.2f%% (scaled: %d)\r\n",
+             (float)success_rate_percent / 100.0f, success_rate_percent);
+    uart_send_to_interface(debug_msg, interface);
+
+    uart_send_to_interface("=== END FEEDBACK_INFO DEBUG ===\r\n", interface);
+}
+
+/**
+ * @brief Print raw hex payload for debugging
+ */
+static void print_hex_payload(uint8_t *payload, uint16_t len, comm_interface_t interface)
+{
+    //char debug_msg[128];
+    char hex_str[8];
+
+    uart_send_to_interface("Raw Payload (HEX): ", interface);
+
+    for (uint8_t i = 0; i < len; i++) {
+        snprintf(hex_str, sizeof(hex_str), "%02X ", payload[i]);
+        uart_send_to_interface(hex_str, interface);
+
+        // Add newline every 16 bytes for readability
+        if ((i + 1) % 16 == 0) {
+            uart_send_to_interface("\r\n                   ", interface);
+        }
+    }
+    uart_send_to_interface("\r\n", interface);
+}
+
+/**
+ * @brief Decode and print persisted settings from flash (header + payload)
+ */
+static void print_persisted_settings_decoded(comm_interface_t interface)
+{
+    // Access flash directly
+    const SettingsHeader *hdr = (const SettingsHeader*)FLASH_CFG_START_ADDR;
+    const uint8_t *payload = (const uint8_t*)(FLASH_CFG_START_ADDR + sizeof(SettingsHeader));
+
+    // Basic header validation
+    if (hdr->magic != SETTINGS_MAGIC || hdr->version != SETTINGS_VERSION) {
+        uart_send_to_interface("[DECODE] No valid settings header found\r\n", interface);
+        return;
+    }
+
+    if (hdr->payload_len == 0 || hdr->payload_len > (FLASH_SECTOR_SIZE - sizeof(SettingsHeader))) {
+        uart_send_to_interface("[DECODE] Invalid payload length in header\r\n", interface);
+        return;
+    }
+
+    // CRC check
+    uint32_t calc = crc32_compute(payload, hdr->payload_len);
+    if (calc != hdr->crc32) {
+        char m[96];
+        snprintf(m, sizeof(m), "[DECODE] CRC mismatch (calc=0x%08lX hdr=0x%08lX len=%lu)\r\n",
+                 (unsigned long)calc, (unsigned long)hdr->crc32, (unsigned long)hdr->payload_len);
+        uart_send_to_interface(m, interface);
+        return;
+    }
+
+    // Parse payload per CMD_SET_DEVICE_SETTINGS layout (10-byte header or legacy 9-byte)
+    const uint8_t *p = payload;
+    uint32_t len = hdr->payload_len;
+    if (len < 9U) {
+        uart_send_to_interface("[DECODE] Payload too short to parse\r\n", interface);
+        return;
+    }
+
+    // Try 10-byte header first
+    int n_from_10 = -1, n_from_9 = -1;
+    if (len >= 10) {
+        int rem10 = (len - 10) % 11; // each element is 11 bytes (3 + 4 + 4)
+        if (rem10 == 0) n_from_10 = (len - 10) / 11;
+    }
+    if (len >= 9) {
+        int rem9 = (len - 9) % 11;
+        if (rem9 == 0) n_from_9 = (len - 9) / 11;
+    }
+
+    bool use_10 = n_from_10 > 0;
+    bool use_9  = (!use_10) && (n_from_9 > 0);
+    if (!use_10 && !use_9) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "[DECODE] Cannot infer element count from len=%lu\r\n", (unsigned long)len);
+        uart_send_to_interface(msg, interface);
+        return;
+    }
+
+    // Extract fields
+    int16_t freefall  = (int16_t)(p[0] | (p[1] << 8));
+    int16_t hptf      = (int16_t)(p[2] | (p[3] << 8));
+    uint8_t harmonic  = p[4];
+    uint16_t duration = (uint16_t)(p[5] | (p[6] << 8));
+    uint8_t element_count = use_10 ? p[7] : (uint8_t)n_from_9;
+    uint8_t feedback_en   = use_10 ? p[8] : p[7];
+    uint8_t tol_scaled    = use_10 ? p[9] : p[8];
+
+    const char* harmonic_str = "FULL";
+    if (harmonic == 1) harmonic_str = "HALF";
+    else if (harmonic == 2) harmonic_str = "QUARTER";
+
+    char head[160];
+    snprintf(head, sizeof(head),
+             "[DECODE] freefall=%d, hptf=%d, harmonic=%s(%u), duration_ms=%u, elements=%u, feedback=%s, tolerance=%.3fV\r\n",
+             freefall, hptf, harmonic_str, harmonic, duration, element_count,
+             feedback_en ? "ON" : "OFF", (float)tol_scaled / 1000.0f);
+    uart_send_to_interface(head, interface);
+
+    // Elements list
+    const uint8_t *ep = p + (use_10 ? 10 : 9);
+    for (uint8_t i = 0; i < element_count; i++) {
+        if ((uint32_t)(ep + 11 - payload) > len) {
+            uart_send_to_interface("[DECODE] Reached end of payload while parsing elements\r\n", interface);
+            break;
+        }
+        char sym[4] = {0};
+        memcpy(sym, ep, 3); ep += 3;
+        float vout_base = 0.0f; memcpy(&vout_base, ep, sizeof(float)); ep += sizeof(float);
+        uint32_t freq = (uint32_t)(ep[0] | (ep[1] << 8) | (ep[2] << 16) | (ep[3] << 24)); ep += 4;
+
+        char line[160];
+        snprintf(line, sizeof(line), "[DECODE] Element[%u]: %s, VoutBase=%.3f V, Freq=%lu Hz\r\n",
+                 i, sym, vout_base, (unsigned long)freq);
+        uart_send_to_interface(line, interface);
+    }
+}
+
+/**
+ * @brief Check if bootloader entry is requested and jump if needed
+ * Must be called early in boot process before peripheral initialization
+ */
+static void check_bootloader_entry(void)
+{
+    if (jump_to_bootloader_magic == JUMP_TO_BOOTLOADER_MAGIC_CODE) {
+        // Clear the magic value first
+        jump_to_bootloader_magic = 0;
+
+        // Disable all interrupts
+        __disable_irq();
+
+        // Deinitialize HAL to clean up any partially initialized peripherals
+        HAL_DeInit();
+
+        // Reset critical peripheral clocks to clean state
+        __HAL_RCC_GPIOA_FORCE_RESET();
+        __HAL_RCC_GPIOB_FORCE_RESET();
+        __HAL_RCC_GPIOC_FORCE_RESET();
+        __HAL_RCC_GPIOD_FORCE_RESET();
+        __HAL_RCC_GPIOE_FORCE_RESET();
+        __HAL_RCC_GPIOF_FORCE_RESET();
+        __HAL_RCC_USART2_FORCE_RESET();
+        __HAL_RCC_USART10_FORCE_RESET();
+
+        // STM32H7A3 specific peripheral reset macros
+        __HAL_RCC_DAC12_FORCE_RESET();    // Changed from DAC1 to DAC12
+        __HAL_RCC_ADC12_FORCE_RESET();    // Changed from ADC1 to ADC12
+
+        __HAL_RCC_GPIOA_RELEASE_RESET();
+        __HAL_RCC_GPIOB_RELEASE_RESET();
+        __HAL_RCC_GPIOC_RELEASE_RESET();
+        __HAL_RCC_GPIOD_RELEASE_RESET();
+        __HAL_RCC_GPIOE_RELEASE_RESET();
+        __HAL_RCC_GPIOF_RELEASE_RESET();
+        __HAL_RCC_USART2_RELEASE_RESET();
+        __HAL_RCC_USART10_RELEASE_RESET();
+
+        // STM32H7A3 specific peripheral release macros
+        __HAL_RCC_DAC12_RELEASE_RESET();  // Changed from DAC1 to DAC12
+        __HAL_RCC_ADC12_RELEASE_RESET();  // Changed from ADC1 to DAC12
+
+        // Set up bootloader jump
+        void (*bootloader)(void) = (void (*)(void)) (*((uint32_t *) (SYSMEM_RESET_VECTOR + 4)));
+
+        // Set stack pointer to bootloader's stack
+        __set_MSP(*((uint32_t *) SYSMEM_RESET_VECTOR));
+
+        // Jump to system bootloader
+        bootloader();
+
+        // Should never reach here
+        while(1) {
+            // If we somehow get here, trigger a hardware reset
+            NVIC_SystemReset();
+        }
+    }
+}
+
+/**
+ * @brief Handle CMD_ENTER_BOOTLOADER command for OTA updates
+ * @param source_interface Interface that sent the command
+ */
+static void handle_enter_bootloader(comm_interface_t source_interface)
+{
+    char debug_msg[64];
+
+    // Send acknowledgment that we're entering bootloader
+    send_data_ack_to_interface(ACK_OK, "Entering bootloader mode for OTA\n", source_interface);
+
+    snprintf(debug_msg, sizeof(debug_msg), "OTA: Bootloader entry requested via interface %d\r\n", source_interface);
+    uart_send_to_interface(debug_msg, source_interface);
+
+    // Allow time for response to be transmitted
+    HAL_Delay(100);
+
+    // Disable all peripherals and stop tests
+    config.heartbeat_enabled = false;
+    system_state.stop_current_test = true;
+
+    // Important: Ensure all data is written to RAM and pending flash operations complete
+    __DSB();
+    __ISB();
+
+    // Set magic value with memory barriers
+    jump_to_bootloader_magic = JUMP_TO_BOOTLOADER_MAGIC_CODE;
+    __DSB();
+    __ISB();
+
+    // Send final debug message
+    uart_send_to_interface("OTA: Triggering system reset...\r\n", source_interface);
+    HAL_Delay(100); // Increased delay to ensure message is sent
+
+    // Ensure caches are clean
+    SCB_InvalidateICache();
+    #if defined(SCB_CleanDCache)
+    SCB_CleanDCache();
+    #endif
+
+    // Final barrier before reset
+    __DSB();
+    __ISB();
+
+    // Trigger software reset - bootloader entry will happen on restart
+    NVIC_SystemReset();
+
+    // Should never reach here
+    while(1);
+}
+
+/* ===================== Flash helper implementations (added) ===================== */
+
+static uint32_t Flash_GetSector(uint32_t Address)
+{
+    uint32_t sector = 0U;
+    if (Address < (FLASH_BASE + FLASH_BANK_SIZE)) {
+        sector = (Address - FLASH_BASE) / FLASH_SECTOR_SIZE;           /* Bank1 sector index */
+    } else {
+        sector = (Address - (FLASH_BASE + FLASH_BANK_SIZE)) / FLASH_SECTOR_SIZE; /* Bank2 sector index */
+    }
+    return sector;
+}
+
+static uint32_t Flash_GetBank(uint32_t Address)
+{
+    return (Address < (FLASH_BASE + FLASH_BANK_SIZE)) ? FLASH_BANK_1 : FLASH_BANK_2;
+}
+
+static void Flash_Erase(uint32_t startAddr, uint32_t endAddr)
+{
+    char msg[120];
+    snprintf(msg, sizeof(msg), "Flash_Erase: 0x%08lX..0x%08lX\r\n", (unsigned long)startAddr, (unsigned long)endAddr);
+    uart_send(msg);
+
+    // Ensure address alignment
+    if ((startAddr % FLASH_WORD_SIZE) != 0U) {
+        uart_send("ERROR: Start address not aligned\r\n");
+        return;
+    }
+
+    // Disable and clean both caches
+    SCB_DisableICache();
+    #if defined(SCB_DisableDCache)
+    SCB_CleanDCache();
+    SCB_DisableDCache();
+    #endif
+
+    // Memory barriers before flash operation
+    __DSB();
+    __ISB();
+
+    HAL_FLASH_Unlock();
+
+    /* Clear any lingering flags */
+    #if defined(__HAL_FLASH_CLEAR_FLAG) && (defined(FLASH_FLAG_ALL_ERRORS_BANK1) || defined(FLASH_FLAG_EOP))
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS_BANK1 | FLASH_FLAG_ALL_ERRORS_BANK2 | FLASH_FLAG_EOP);
+    #endif
+
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t first = Flash_GetSector(startAddr);
+    uint32_t last  = Flash_GetSector(endAddr);
+    uint32_t nb    = (last >= first) ? (last - first + 1U) : 0U;
+
+    erase.TypeErase  = FLASH_TYPEERASE_SECTORS;
+    erase.Banks      = Flash_GetBank(startAddr);
+    erase.Sector     = first;
+    erase.NbSectors  = nb;
+
+    uint32_t sectorError = 0U;
+    if (HAL_FLASHEx_Erase(&erase, &sectorError) != HAL_OK) {
+        snprintf(msg, sizeof(msg), "Flash_Erase ERROR: sectorError=0x%08lX\r\n", (unsigned long)sectorError);
+        uart_send(msg);
+    } else {
+        uart_send("Flash_Erase OK\r\n");
+    }
+
+    HAL_FLASH_Lock();
+    SCB_EnableICache();
+}
+
+static void Flash_VerifyErase(uint32_t startAddr, uint32_t endAddr)
+{
+    uart_send("Flash_VerifyErase: verifying erase...\r\n");
+
+    // Full erase verification
+    uint32_t addr = startAddr;
+    uint32_t errors = 0U;
+    
+    // Disable caches temporarily for direct flash read
+    SCB_DisableICache();
+    #if defined(SCB_DisableDCache)
+    SCB_DisableDCache();
+    #endif
+
+    while (addr <= endAddr) {
+    volatile uint32_t *word = (volatile uint32_t*)addr;
+        if (*word != 0xFFFFFFFFU) {
+            errors++;
+            if (errors <= 4U) {
+                char m[96];
+                snprintf(m, sizeof(m), "  Not erased @0x%08lX = 0x%08lX\r\n", 
+                         (unsigned long)addr, (unsigned long)*word);
+                uart_send(m);
+            }
+        }
+        addr += 4; // Check word at a time for efficiency
+    }
+
+    // Re-enable caches
+    SCB_EnableICache();
+    #if defined(SCB_EnableDCache)
+    SCB_EnableDCache();
+    #endif
+
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Erase verify: header errors=%lu\r\n", (unsigned long)errors);
+    uart_send(msg);
+}
+
+static bool Flash_Write(uint32_t startAddr, const uint64_t *data, uint32_t numFlashWords, uint32_t total_data_len)
+{
+    bool success = true;
+    char msg[120];
+    HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_SET);  // LED ON - Starting flash write
+    
+    snprintf(msg, sizeof(msg), "\r\n[FLASH_WRITE] START @0x%08lX words=%lu (32B each)\r\n", 
+             (unsigned long)startAddr, (unsigned long)numFlashWords);
+    uart_send(msg);
+
+    // Validate address alignment
+    if ((startAddr % FLASH_WORD_SIZE) != 0U) {
+        uart_send("[FLASH_WRITE] ERROR: Start address not aligned to 32 bytes\r\n");
+    HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
+        return false;
+    }
+
+    uart_send("[FLASH_WRITE] Disabling caches...\r\n");
+    // Ensure caches are clean and disabled before flash operation
+    SCB_DisableICache();
+    #if defined(SCB_DisableDCache)
+    SCB_CleanDCache();
+    SCB_DisableDCache();
+    #endif
+
+    // Memory barrier
+    __DSB();
+    __ISB();
+
+    uart_send("[FLASH_WRITE] Unlocking flash...\r\n");
+    HAL_FLASH_Unlock();
+    
+    // Declare aligned temporary buffer outside the loop to ensure it stays in scope
+    uint8_t tempBuf[FLASH_WORD_SIZE] __attribute__((aligned(32)));
+
+    for (uint32_t i = 0; i < numFlashWords && success; ++i) {
+        snprintf(msg, sizeof(msg), "[FLASH_WRITE] Writing word %lu/%lu @0x%08lX\r\n", 
+                 (unsigned long)(i+1), (unsigned long)numFlashWords, (unsigned long)startAddr);
+        uart_send(msg);
+
+        // Always copy 32 bytes from buffer, pad with 0xFF if last block is partial
+        const uint8_t *src = ((const uint8_t *)data) + (i * FLASH_WORD_SIZE);
+        memset(tempBuf, 0xFF, FLASH_WORD_SIZE); // Pre-fill with erased state
+        uint32_t bytes_to_copy = FLASH_WORD_SIZE;
+        uint32_t remaining = total_data_len - (i * FLASH_WORD_SIZE);
+        if (remaining < FLASH_WORD_SIZE) {
+            bytes_to_copy = remaining;
+        }
+        memcpy(tempBuf, src, bytes_to_copy);
+        
+        // Debug: show what we're about to write
+        snprintf(msg, sizeof(msg), "[FLASH_WRITE] Writing bytes: %02X %02X %02X %02X %02X %02X %02X %02X...\r\n",
+                 tempBuf[0], tempBuf[1], tempBuf[2], tempBuf[3], tempBuf[4], tempBuf[5], tempBuf[6], tempBuf[7]);
+        uart_send(msg);
+        
+        const void *srcWord = tempBuf;
+
+        // Debug message to show the address of srcWord for alignment tracking
+        snprintf(msg, sizeof(msg), "[FLASH_WRITE] srcWord pointer: 0x%08lX\r\n", (unsigned long)(uintptr_t)srcWord);
+        uart_send(msg);
+
+        // Program both 16-byte halves per 32-byte flashword.
+        // Prefer QUADWORD when available, otherwise attempt two FLASHWORD writes at +0 and +16.
+        #ifdef FLASH_TYPEPROGRAM_QUADWORD
+        uart_send("[FLASH_WRITE] Program 16B half #1 (QUADWORD)\r\n");
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_QUADWORD, startAddr, (uint32_t)(uintptr_t)tempBuf) != HAL_OK) {
+            uart_send("[FLASH_WRITE] ERROR: HAL_FLASH_Program (first 16B) failed!\r\n");
+            uint32_t error = HAL_FLASH_GetError();
+            snprintf(msg, sizeof(msg), "[FLASH_WRITE] Flash error flags: 0x%08lX\r\n", (unsigned long)error);
+            uart_send(msg);
+            success = false;
+            break;
+        }
+        uart_send("[FLASH_WRITE] Program 16B half #2 (QUADWORD)\r\n");
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_QUADWORD, startAddr + 16U, (uint32_t)(uintptr_t)(tempBuf + 16U)) != HAL_OK) {
+            uart_send("[FLASH_WRITE] ERROR: HAL_FLASH_Program (second 16B) failed!\r\n");
+            uint32_t error = HAL_FLASH_GetError();
+            snprintf(msg, sizeof(msg), "[FLASH_WRITE] Flash error flags: 0x%08lX\r\n", (unsigned long)error);
+            uart_send(msg);
+            success = false;
+            break;
+        }
+        #else
+        uart_send("[FLASH_WRITE] Program 16B half #1 (FLASHWORD)\r\n");
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, startAddr, (uint32_t)(uintptr_t)tempBuf) != HAL_OK) {
+            uart_send("[FLASH_WRITE] ERROR: HAL_FLASH_Program (first 16B) failed!\r\n");
+            uint32_t error = HAL_FLASH_GetError();
+            snprintf(msg, sizeof(msg), "[FLASH_WRITE] Flash error flags: 0x%08lX\r\n", (unsigned long)error);
+            uart_send(msg);
+            success = false;
+            break;
+        }
+        uart_send("[FLASH_WRITE] Program 16B half #2 (FLASHWORD)\r\n");
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, startAddr + 16U, (uint32_t)(uintptr_t)(tempBuf + 16U)) != HAL_OK) {
+            uart_send("[FLASH_WRITE] ERROR: HAL_FLASH_Program (second 16B) failed!\r\n");
+            uint32_t error = HAL_FLASH_GetError();
+            snprintf(msg, sizeof(msg), "[FLASH_WRITE] Flash error flags: 0x%08lX\r\n", (unsigned long)error);
+            uart_send(msg);
+            success = false;
+            break;
+        }
+        #endif
+
+    // Immediately read back and print the just-written 32B (8 words)
+    uint32_t *verify = (uint32_t*)startAddr;
+    snprintf(msg, sizeof(msg), "[FLASH_WRITE] Readback @0x%08lX: %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX\r\n",
+         (unsigned long)startAddr,
+         verify[0], verify[1], verify[2], verify[3], verify[4], verify[5], verify[6], verify[7]);
+    uart_send(msg);
+
+        // Additional verification - compare with source data directly
+        uint32_t *src_data = (uint32_t*)srcWord;
+        bool data_match = true;
+        for (uint32_t j = 0; j < FLASH_WORD_SIZE/sizeof(uint32_t); j++) {
+            if (src_data[j] != verify[j]) {
+                data_match = false;
+                snprintf(msg, sizeof(msg), "[FLASH_WRITE] MISMATCH at index %lu: Expected %08lX, Got %08lX\r\n",
+                         (unsigned long)j, (unsigned long)src_data[j], (unsigned long)verify[j]);
+                uart_send(msg);
+            }
+        }
+        if (data_match) {
+            uart_send("[FLASH_WRITE] Verification successful\r\n");
+        } else {
+            success = false;
+            // Stop writing further to avoid partial/corrupt storage
+            break;
+        }
+
+        startAddr += FLASH_WORD_SIZE;
+    }
+
+    uart_send("[FLASH_WRITE] Locking flash...\r\n");
+    HAL_FLASH_Lock();
+
+    // Full memory barrier and cache handling after flash operation
+    uart_send("[FLASH_WRITE] Executing memory barriers...\r\n");
+    __DSB();
+    __ISB();
+
+    uart_send("[FLASH_WRITE] Re-enabling caches...\r\n");
+    // Re-enable caches with invalidation
+    SCB_InvalidateICache();
+    SCB_EnableICache();
+    #if defined(SCB_EnableDCache)
+    SCB_InvalidateDCache();
+    SCB_EnableDCache();
+    #endif
+
+    // Final barrier to ensure cache operations complete
+    __DSB();
+    __ISB();
+    
+    if (success) {
+        uart_send("[FLASH_WRITE] COMPLETE - Flash write operation successful\r\n");
+    } else {
+        uart_send("[FLASH_WRITE] FAILED - Flash write operation failed\r\n");
+    }
+    HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);  // LED OFF - Flash write complete
+
+    uart_send("[FLASH_WRITE] Re-initializing UART interrupts after flash write\r\n");
+    HAL_UART_AbortReceive_IT(&huart2);
+    HAL_UART_AbortReceive_IT(&huart10);
+    HAL_Delay(1);
+    HAL_UART_Receive_IT(&huart2, &uart2_ringbuf.buffer[uart2_ringbuf.head], 1);
+    HAL_UART_Receive_IT(&huart10, &uart10_ringbuf.buffer[uart10_ringbuf.head], 1);
+
+    return success;
+
+    /* Invalidate caches after programming to ensure coherent reads */
+    SCB_CleanInvalidateDCache();
+    SCB_InvalidateICache();
+}
+
+static void Flash_VerifyWrite(uint32_t startAddr, const uint64_t *expected, uint32_t numFlashWords)
+{
+    uart_send("Flash_VerifyWrite: verifying (32B words)...\r\n");
+
+    uint32_t errors = 0U;
+    const uint8_t *exp = (const uint8_t*)expected;
+    for (uint32_t i = 0; i < numFlashWords; ++i) {
+        const uint8_t *expWord = exp + i*FLASH_WORD_SIZE;
+        /* Compare 32 bytes */
+        for (uint32_t b = 0; b < FLASH_WORD_SIZE; ++b) {
+            uint8_t rd = *(volatile const uint8_t*)(startAddr + b);
+            if (rd != expWord[b]) { errors++; break; }
+        }
+        startAddr += FLASH_WORD_SIZE;
+    }
+
+    char sum[96];
+    snprintf(sum, sizeof(sum), "Write verify: errors=%lu\r\n", (unsigned long)errors);
+    uart_send(sum);
+}
+
+static void Flash_Read(uint32_t startAddr, uint32_t num128Words)
+{
+    char msg[160];
+    snprintf(msg, sizeof(msg), "Flash_Read: @0x%08lX words=%lu\r\n", (unsigned long)startAddr, (unsigned long)num128Words);
+    uart_send(msg);
+
+    for (uint32_t i = 0; i < num128Words; ++i) {
+    uint64_t rd0 = *(volatile uint64_t*)(startAddr + 0U);
+    uint64_t rd1 = *(volatile uint64_t*)(startAddr + 8U);
+        snprintf(msg, sizeof(msg), "  Read @0x%08lX: %08lX%08lX %08lX%08lX\r\n",
+                 (unsigned long)startAddr,
+                 (unsigned long)(rd0 >> 32), (unsigned long)(rd0 & 0xFFFFFFFFUL),
+                 (unsigned long)(rd1 >> 32), (unsigned long)(rd1 & 0xFFFFFFFFUL));
+        uart_send(msg);
+        startAddr += 16U;
+    }
+}
+
+/* ===================== CRC32 and persisted settings loader ===================== */
+
+static uint32_t crc32_compute(const uint8_t *data, uint32_t len)
+{
+    // Memory barrier to ensure consistent reads
+    __DSB();
+    __ISB();
+
+    uint32_t crc = 0xFFFFFFFFUL;
+    const uint32_t *word_data = (const uint32_t*)data;
+    uint32_t words = len >> 2;
+    uint32_t remaining = len & 3;
+
+    // Process 4 bytes at a time for better performance
+    for (uint32_t i = 0; i < words; ++i) {
+        uint32_t word = word_data[i];
+        for (uint8_t j = 0; j < 32; j += 8) {
+            uint32_t byte = (word >> j) & 0xFFU;
+            crc ^= byte;
+            for (uint8_t k = 0; k < 8; ++k) {
+                uint32_t mask = -(crc & 1U);
+                crc = (crc >> 1) ^ (0xEDB88320UL & mask);
+            }
+        }
+    }
+
+    // Handle remaining bytes
+    const uint8_t *byte_data = (const uint8_t*)&word_data[words];
+    for (uint32_t i = 0; i < remaining; ++i) {
+        uint32_t byte = byte_data[i];
+        crc ^= byte;
+        for (uint8_t j = 0; j < 8; ++j) {
+            uint32_t mask = -(crc & 1U);
+            crc = (crc >> 1) ^ (0xEDB88320UL & mask);
+        }
+    }
+
+    // Memory barrier after computation
+    __DSB();
+    __ISB();
+
+    return ~crc;
+}
+
+/* ===================== SWP persistence (separate sector) ===================== */
+
+static bool swp_persist_payload(const uint8_t *payload, uint16_t len)
+{
+    if (!payload || len == 0 || len > PKT_MAX_PAYLOAD) {
+        uart_send("SWP: invalid payload to persist\r\n");
+        return false;
+    }
+
+    // Build header
+    SwpHeader hdr = {
+        .magic = SWP_MAGIC,
+        .version = (uint16_t)SWP_VERSION,
+        .reserved = 0,
+        .payload_len = (uint32_t)len,
+        .crc32 = crc32_compute(payload, len)
+    };
+
+    uint32_t total_len = sizeof(SwpHeader) + (uint32_t)len;
+    uint32_t num_words = (total_len + FLASH_WORD_SIZE - 1U) / FLASH_WORD_SIZE;
+    uint32_t total_aligned = num_words * FLASH_WORD_SIZE;
+
+    static uint8_t __attribute__((aligned(32))) swp_buf[1024];
+    if (total_aligned > sizeof(swp_buf)) {
+        uart_send("SWP: buffer too small\r\n");
+        return false;
+    }
+    memset(swp_buf, 0xFF, total_aligned);
+    memcpy(swp_buf, &hdr, sizeof(hdr));
+    memcpy(swp_buf + sizeof(hdr), payload, len);
+
+    // Erase SWP sector then program
+    Flash_Erase(FLASH_SWP_START_ADDR, FLASH_SWP_END_ADDR);
+    Flash_VerifyErase(FLASH_SWP_START_ADDR, FLASH_SWP_END_ADDR);
+
+    #if defined(SCB_CleanDCache_by_Addr)
+    SCB_CleanDCache_by_Addr((uint32_t*)swp_buf, (int32_t)total_aligned);
+    #endif
+
+    bool ok = Flash_Write(FLASH_SWP_START_ADDR, (const uint64_t*)swp_buf, num_words, total_len);
+    if (!ok) {
+        uart_send("SWP: Flash_Write failed\r\n");
+        return false;
+    }
+    uart_send("SWP: persisted latest payload\r\n");
+    return true;
+}
+
+static bool swp_read_payload(uint8_t *out_buf, uint16_t *inout_len)
+{
+    if (!out_buf || !inout_len || *inout_len == 0) return false;
+
+    // Disable caches for coherent read
+    SCB_DisableICache();
+    #if defined(SCB_DisableDCache)
+    SCB_DisableDCache();
+    #endif
+
+    const SwpHeader *hdr = (const SwpHeader*)FLASH_SWP_START_ADDR;
+    const uint8_t *payload = (const uint8_t*)(FLASH_SWP_START_ADDR + sizeof(SwpHeader));
+
+    __DSB(); __ISB();
+
+    bool ok = false;
+    do {
+        if (hdr->magic != SWP_MAGIC || hdr->version != SWP_VERSION) break;
+        if (hdr->payload_len == 0 || hdr->payload_len > PKT_MAX_PAYLOAD) break;
+        uint32_t end = FLASH_SWP_START_ADDR + sizeof(SwpHeader) + hdr->payload_len;
+        if (end > FLASH_SWP_END_ADDR + 1U) break;
+        uint32_t calc = crc32_compute(payload, hdr->payload_len);
+        if (calc != hdr->crc32) break;
+        uint16_t to_copy = (uint16_t)hdr->payload_len;
+        if (to_copy > *inout_len) break;
+        memcpy(out_buf, payload, to_copy);
+        *inout_len = to_copy;
+        ok = true;
+    } while(0);
+
+    // Re-enable caches
+    SCB_EnableICache();
+    #if defined(SCB_EnableDCache)
+    SCB_EnableDCache();
+    #endif
+
+    return ok;
+}
+
+static void send_swp_parameters(const uint8_t *payload, uint16_t len)
+{
+    if (!payload || len == 0) return;
+    // Reuse existing packet builder; send to both interfaces without altering protocol
+    send_packet_to_interface(CMD_SEND_SW_PARAMETERS, (uint8_t*)payload, len, INTERFACE_BOTH);
+}
+
+// Apply SWP payload locally once (no ACK, no persist, no loop)
+static bool apply_swp_payload_once(const uint8_t *payload, uint16_t len)
+{
+    if (!payload || len < 1) return false;
+    uint8_t element_count = payload[0];
+    if (element_count == 0) return false;
+    if (len != (uint16_t)(1 + element_count * 4)) return false;
+
+    TestInput input = {0};
+    OutputResult output = {0};
+
+    if (!allocate_test_input(&input, element_count)) return false;
+    if (!ensure_dac_sequence_capacity(element_count)) {
+        free_test_input(&input);
+        return false;
+    }
+
+    input.free_fall = config.freefall;
+    input.hptf = config.hptf;
+    strncpy(input.harmonic, config.harmonic, sizeof(input.harmonic) - 1);
+    input.element_count = element_count;
+
+    bool parse_error = false;
+    for (uint8_t i = 0; i < element_count; i++) {
+        input.elements[i].symbol[0] = payload[1 + i*4];
+        input.elements[i].symbol[1] = payload[2 + i*4];
+        input.elements[i].symbol[2] = '\0';
+        input.elements[i].quantity   = payload[3 + i*4] | (payload[4 + i*4] << 8);
+        if (input.elements[i].quantity == 0) { parse_error = true; break; }
+    }
+    if (parse_error) { free_test_input(&input); return false; }
+
+    bool ok = generate_output(&input, &output);
+    if (!ok) { free_test_input(&input); return false; }
+
+    // Continuous loop until stop flag set; send heartbeat after each iteration
+    system_state.stop_current_test = false;
+    system_state.feedback_iteration_count = 0;
+    system_state.last_iteration.element_count = 0;
+    system_state.last_sequence_completed = false;
+    while (!system_state.stop_current_test) {
+        apply_output(&output);
+
+        if (config.feedback_auto_send_enabled && system_state.last_sequence_completed) {
+            uint32_t n = (config.feedback_cadence_n == 0) ? 1 : config.feedback_cadence_n;
+            uint32_t now = HAL_GetTick();
+            if (((system_state.feedback_iteration_count % n) == 0) &&
+                ((now - system_state.last_feedback_send_tick) >= config.feedback_min_interval_ms)) {
+                send_combined_feedback_info(INTERFACE_BOTH);
+                system_state.last_feedback_send_tick = now;
+                system_state.last_sequence_completed = false; // consume the completion
+            }
+        }
+        // Heartbeat at end of each iteration
+        if (config.heartbeat_enabled) {
+            send_heartbeat_packet();
+        }
+        // Allow a small delay to avoid tight loop
+        HAL_Delay(10);
+        check_for_ready_command_stop();
+        if (system_state.stop_current_test) break;
+        // If a new SWP was received while running, break to allow switch
+        if (swp_deferred_pending) break;
+
+        // If not in continuous mode, stop after one full sequence
+        if (!config.continuous_mode && system_state.last_sequence_completed) {
+            system_state.stop_current_test = true;
+            break;
+        }
+    }
+
+    free_test_input(&input);
+    free_output_result(&output);
+    swp_loop_active = false;
+    return true;
+}
+
+static void load_and_resend_swp_if_any(void)
+{
+    uint8_t buf[PKT_MAX_PAYLOAD];
+    uint16_t cap = sizeof(buf);
+    if (swp_read_payload(buf, &cap)) {
+        uart_send("SWP: Restoring last payload at boot\r\n");
+        // Apply locally in a continuous loop until a stop is requested or a new SWP arrives
+        (void)apply_swp_payload_once(buf, cap);
+        // If a new SWP was queued while running, handle it now
+        if (swp_deferred_pending) {
+            uart_send("SWP: Switching to newly received parameters\r\n");
+            swp_deferred_pending = false;
+            (void)apply_swp_payload_once(swp_deferred_storage, swp_deferred_pkt.len);
+        }
+    } else {
+        uart_send("SWP: No valid persisted payload\r\n");
+    }
+}
+
+static void load_persisted_settings_if_any(void)
+{
+    // Validate base address alignment
+    if ((FLASH_CFG_START_ADDR % FLASH_WORD_SIZE) != 0U) {
+        uart_send("FLASH: Config base address not aligned\r\n");
+        return;
+    }
+
+    bool success = false;  // Track if we need to re-enable caches
+
+    // Access flash with caches disabled to ensure coherent reads
+    SCB_DisableICache();
+    #if defined(SCB_DisableDCache)
+    SCB_DisableDCache();
+    #endif
+
+    const SettingsHeader *hdr = (const SettingsHeader*)FLASH_CFG_START_ADDR;
+    const uint8_t *payload = (const uint8_t*)(FLASH_CFG_START_ADDR + sizeof(SettingsHeader));
+
+    // Memory barriers before validation
+    __DSB();
+    __ISB();
+
+    // Basic header validation
+    if (hdr->magic != SETTINGS_MAGIC || hdr->version != SETTINGS_VERSION) {
+        uart_send("FLASH: No valid settings header found\r\n");
+        goto cleanup;
+    }
+
+    // Payload bounds check (no alignment requirement; CRC covers exact length)
+    if (hdr->payload_len == 0 || 
+        hdr->payload_len > (FLASH_SECTOR_SIZE - sizeof(SettingsHeader))) {
+        char dbg[96];
+        snprintf(dbg, sizeof(dbg), "FLASH: Invalid payload length (%lu)\r\n", (unsigned long)hdr->payload_len);
+        uart_send(dbg);
+        goto cleanup;
+    }
+
+    // Verify payload address range
+    uint32_t payload_end = FLASH_CFG_START_ADDR + sizeof(SettingsHeader) + hdr->payload_len;
+    if (payload_end > FLASH_CFG_END_ADDR) {
+        uart_send("FLASH: Payload exceeds flash sector\r\n");
+        goto cleanup;
+    }
+
+    uint32_t calc = crc32_compute(payload, hdr->payload_len);
+    if (calc != hdr->crc32) {
+        char m[128];
+        snprintf(m, sizeof(m), "FLASH: CRC mismatch (calc=0x%08lX hdr=0x%08lX len=%lu)\r\n",
+                 (unsigned long)calc, (unsigned long)hdr->crc32, (unsigned long)hdr->payload_len);
+        uart_send(m);
+        return;
+    }
+
+    /* Parse payload using same format expected by CMD_SET_DEVICE_SETTINGS */
+    const uint8_t *p = payload;
+    uint32_t len = hdr->payload_len;
+    if (len < 10U) {
+        uart_send("FLASH: Payload too short\r\n");
+        return;
+    }
+
+    /* Extract basic settings (same order as in handler) */
+    int16_t new_freefall = (int16_t)(p[0] | (p[1] << 8));
+    int16_t new_hptf     = (int16_t)(p[2] | (p[3] << 8));
+    uint8_t harmonic_val = p[4];
+    uint16_t new_duration_ms = (uint16_t)(p[5] | (p[6] << 8));
+    uint8_t new_element_count = p[7];
+    uint8_t feedback_enabled = p[8];
+    uint8_t feedback_tolerance_scaled = p[9]; // Tolerance * 1000 (e.g., 1 = 0.001V)
+
+    /* Validate */
+    if (new_freefall < 0 || new_hptf <= 0 || harmonic_val > 2 ||
+        new_duration_ms == 0 || new_element_count == 0 ||
+        feedback_tolerance_scaled == 0 || feedback_tolerance_scaled > 100) {
+        uart_send("FLASH: Payload values invalid\r\n");
+        return;
+    }
+
+    /* Update config */
+    config.freefall = new_freefall;
+    config.hptf = new_hptf;
+    strncpy(config.harmonic, harmonic_enum_to_str(harmonic_val), sizeof(config.harmonic) - 1);
+    config.harmonic[sizeof(config.harmonic) - 1] = '\0';
+    config.duration_ms = new_duration_ms;
+    config.feedback_enabled = (feedback_enabled != 0);
+    config.feedback_tolerance = (float)feedback_tolerance_scaled / 1000.0f;
+
+    /* Elements list starts after byte 10 (consistent with expected_len formula) */
+    const uint8_t *ep = &p[10];
+    const uint32_t per_elem = 3U + sizeof(float) + 4U;
+    if ((10U + new_element_count * per_elem) > len) {
+        uart_send("FLASH: Element data length mismatch\r\n");
+        return;
+    }
+
+    for (uint8_t i = 0; i < new_element_count; i++) {
+        char symbol[4] = {0};
+        memcpy(symbol, ep, 3); ep += 3;
+
+        float vout_base = 0.0f; memcpy(&vout_base, ep, sizeof(float)); ep += sizeof(float);
+        uint32_t new_freq = (uint32_t)(ep[0] | (ep[1] << 8) | (ep[2] << 16) | (ep[3] << 24)); ep += 4;
+
+        update_or_add_element(symbol, vout_base, new_freq);
+    }
+
+    uart_send("FLASH: Persisted settings loaded\r\n");
+    success = true;
+
+cleanup:
+    // Re-enable caches
+    SCB_EnableICache();
+    #if defined(SCB_EnableDCache)
+    SCB_EnableDCache();
+    #endif
+
+    if (!success) {
+        uart_send("FLASH: Failed to load settings\r\n");
+    }
+}
+
+/* System Clock Configuration -----------------------------------------------*/
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /*AXI clock gating */
+  RCC->CKGAENR = 0xE003FFFF;
+
+  /** Supply configuration update enable
+  */
+  HAL_PWREx_ConfigSupply(PWR_DIRECT_SMPS_SUPPLY);
+
+  /** Configure the main internal regulator output voltage
+  */
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE0);
+
+  while(!__HAL_PWR_GET_FLAG(PWR_FLAG_VOSRDY)) {}
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_DIV1;
+  RCC_OscInitStruct.HSICalibrationValue = 64;
+  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLM = 4;
+  RCC_OscInitStruct.PLL.PLLN = 22;
+  RCC_OscInitStruct.PLL.PLLP = 2;
+  RCC_OscInitStruct.PLL.PLLQ = 4;
+  RCC_OscInitStruct.PLL.PLLR = 2;
+  RCC_OscInitStruct.PLL.PLLRGE = RCC_PLL1VCIRANGE_3;
+  RCC_OscInitStruct.PLL.PLLVCOSEL = RCC_PLL1VCOWIDE;
+  RCC_OscInitStruct.PLL.PLLFRACN = 4096;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2
+                              |RCC_CLOCKTYPE_D3PCLK1|RCC_CLOCKTYPE_D1PCLK1;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.SYSCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB3CLKDivider = RCC_APB3_DIV2;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_APB1_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_APB2_DIV2;
+  RCC_ClkInitStruct.APB4CLKDivider = RCC_APB4_DIV2;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_MultiModeTypeDef multimode = {0};
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Common config
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV2;
+  hadc1.Init.Resolution = ADC_RESOLUTION_16B;
+  hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc1.Init.LowPowerAutoWait = DISABLE;
+  hadc1.Init.ContinuousConvMode = ENABLE;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DR;
+  hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+  hadc1.Init.LeftBitShift = ADC_LEFTBITSHIFT_NONE;
+  hadc1.Init.OversamplingMode = DISABLE;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure the ADC multi-mode
+  */
+  multimode.Mode = ADC_MODE_INDEPENDENT;
+  if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &multimode) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_2;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_1CYCLE_5;
+  sConfig.SingleDiff = ADC_SINGLE_ENDED;
+  sConfig.OffsetNumber = ADC_OFFSET_NONE;
+  sConfig.Offset = 0;
+  sConfig.OffsetSignedSaturation = DISABLE;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief DAC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_DAC1_Init(void)
+{
+
+  /* USER CODE BEGIN DAC1_Init 0 */
+
+  /* USER CODE END DAC1_Init 0 */
+
+  DAC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN DAC1_Init 1 */
+
+  /* USER CODE END DAC1_Init 1 */
+
+  /** DAC Initialization
+  */
+  hdac1.Instance = DAC1;
+  if (HAL_DAC_Init(&hdac1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** DAC channel OUT1 config
+  */
+  sConfig.DAC_SampleAndHold = DAC_SAMPLEANDHOLD_DISABLE;
+  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
+  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
+  sConfig.DAC_ConnectOnChipPeripheral = DAC_CHIPCONNECT_ENABLE;
+  sConfig.DAC_UserTrimming = DAC_TRIMMING_FACTORY;
+  if (HAL_DAC_ConfigChannel(&hdac1, &sConfig, DAC_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN DAC1_Init 2 */
+
+  /* USER CODE END DAC1_Init 2 */
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart2.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart2, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart2, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * @brief USART10 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART10_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART10_Init 0 */
+
+  /* USER CODE END USART10_Init 0 */
+
+  /* USER CODE BEGIN USART10_Init 1 */
+
+  /* USER CODE END USART10_Init 1 */
+  huart10.Instance = USART10;
+  huart10.Init.BaudRate = 115200;
+  huart10.Init.WordLength = UART_WORDLENGTH_8B;
+  huart10.Init.StopBits = UART_STOPBITS_1;
+  huart10.Init.Parity = UART_PARITY_NONE;
+  huart10.Init.Mode = UART_MODE_TX_RX;
+  huart10.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart10.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart10.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart10.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart10.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart10) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart10, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart10, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart10) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART10_Init 2 */
+
+  /* USER CODE END USART10_Init 2 */
+
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOE_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOH_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, LD1_Pin|LD3_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : B1_Pin */
+  GPIO_InitStruct.Pin = B1_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : LD1_Pin LD3_Pin */
+  GPIO_InitStruct.Pin = LD1_Pin|LD3_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : STLINK_RX_Pin STLINK_TX_Pin */
+  GPIO_InitStruct.Pin = STLINK_RX_Pin|STLINK_TX_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  GPIO_InitStruct.Alternate = GPIO_AF7_USART3;
+  HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : LD2_Pin */
+  GPIO_InitStruct.Pin = LD2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
+
+    // Configure PA4 for DAC output
+    GPIO_InitStruct.Pin = GPIO_PIN_4;  // PA4 = DAC1_OUT1
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    // Configure PA2 for ADC input
+    GPIO_InitStruct.Pin = GPIO_PIN_2;  // PA2 = ADC1_IN2
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+ /* MPU Configuration */
+
+void MPU_Config(void)
+{
+  MPU_Region_InitTypeDef MPU_InitStruct = {0};
+
+  /* Disables the MPU */
+  HAL_MPU_Disable();
+
+  /** Initializes and configures the Region and the memory to be protected
+  */
+  MPU_InitStruct.Enable = MPU_REGION_ENABLE;
+  MPU_InitStruct.Number = MPU_REGION_NUMBER0;
+  MPU_InitStruct.BaseAddress = 0x0;
+  MPU_InitStruct.Size = MPU_REGION_SIZE_4GB;
+  MPU_InitStruct.SubRegionDisable = 0x87;
+  MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL0;
+  MPU_InitStruct.AccessPermission = MPU_REGION_NO_ACCESS;
+  MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+  MPU_InitStruct.IsShareable = MPU_ACCESS_SHAREABLE;
+  MPU_InitStruct.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+  MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+
+  HAL_MPU_ConfigRegion(&MPU_InitStruct);
+  /* Enables the MPU */
+  HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+
+}
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
+
+/* Add this function:
+void Flash_WriteRawPayload(const uint8_t *payload, uint32_t payload_len) {
+    uint8_t buf[64] = {0};
+    if (payload_len > 64) payload_len = 64;
+    memcpy(buf, payload, payload_len);
+    // Erase sector first (if needed)
+    Flash_Erase(0x08100000, 0x0810003F);
+    // Write first flashword
+    HAL_FLASH_Unlock();
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, 0x08100000, (uint32_t)(uintptr_t)buf);
+    // Write second flashword
+    HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, 0x08100020, (uint32_t)(uintptr_t)(buf+32));
+    HAL_FLASH_Lock();
+    // Print written data
+    uart_send("[RAW PAYLOAD] Written to flash:\r\n");
+    for (int i = 0; i < 64; i += 16) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "@0x%08lX: ", (unsigned long)(0x08100000 + i));
+        uart_send(msg);
+        for (int j = 0; j < 16; ++j) {
+            snprintf(msg, sizeof(msg), "%02X ", buf[i+j]);
+            uart_send(msg);
+        }
+        uart_send("\r\n");
+    }
+    // Read back and print
+    uart_send("[RAW PAYLOAD] Readback from flash:\r\n");
+    for (int i = 0; i < 64; i += 16) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "@0x%08lX: ", (unsigned long)(0x08100000 + i));
+        uart_send(msg);
+        uint8_t *ptr = (uint8_t *)(0x08100000 + i);
+        for (int j = 0; j < 16; ++j) {
+            snprintf(msg, sizeof(msg), "%02X ", ptr[j]);
+            uart_send(msg);
+        }
+        uart_send("\r\n");
+    }
+}
+*/
+void Flash_WriteRawPayload(const uint8_t *payload, uint32_t payload_len) {
+    // STM32H7 requires 32-byte aligned, 32-byte sized flashwords
+    uint8_t buf1[32] __attribute__((aligned(32))) = {0};
+    uint8_t buf2[32] __attribute__((aligned(32))) = {0};
+    // Copy up to 32 bytes to first flashword, rest to second
+    uint32_t first_len = payload_len > 32 ? 32 : payload_len;
+    memcpy(buf1, payload, first_len);
+    if (payload_len > 32) {
+        memcpy(buf2, payload + 32, payload_len - 32 > 32 ? 32 : payload_len - 32);
+    }
+    uart_send("[RAW PAYLOAD] Buffer 1 before write:\r\n");
+    for (int i = 0; i < 32; ++i) {
+        char msg[8];
+        snprintf(msg, sizeof(msg), "%02X ", buf1[i]);
+        uart_send(msg);
+    }
+    uart_send("\r\n[RAW PAYLOAD] Buffer 2 before write:\r\n");
+    for (int i = 0; i < 32; ++i) {
+        char msg[8];
+        snprintf(msg, sizeof(msg), "%02X ", buf2[i]);
+        uart_send(msg);
+    }
+    uart_send("\r\n[RAW PAYLOAD] Erasing sector...\r\n");
+    Flash_Erase(0x08100000, 0x0810003F);
+    uart_send("[RAW PAYLOAD] Unlocking flash...\r\n");
+    if (HAL_FLASH_Unlock() != HAL_OK) {
+        uart_send("[RAW PAYLOAD] ERROR: HAL_FLASH_Unlock failed!\r\n");
+        return;
+    }
+    uart_send("[RAW PAYLOAD] Writing first flashword to 0x08100010...\r\n");
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, 0x08100010, (uint32_t)(uintptr_t)buf1) != HAL_OK) {
+        uart_send("[RAW PAYLOAD] ERROR: HAL_FLASH_Program failed for first flashword!\r\n");
+        uint32_t error = HAL_FLASH_GetError();
+        char msg[80];
+        snprintf(msg, sizeof(msg), "[RAW PAYLOAD] Flash error flags: 0x%08lX\r\n", (unsigned long)error);
+        uart_send(msg);
+    }
+    uart_send("[RAW PAYLOAD] Writing second flashword to 0x08100020...\r\n");
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, 0x08100020, (uint32_t)(uintptr_t)buf2) != HAL_OK) {
+        uart_send("[RAW PAYLOAD] ERROR: HAL_FLASH_Program failed for second flashword!\r\n");
+        uint32_t error = HAL_FLASH_GetError();
+        char msg[80];
+        snprintf(msg, sizeof(msg), "[RAW PAYLOAD] Flash error flags: 0x%08lX\r\n", (unsigned long)error);
+        uart_send(msg);
+    }
+    HAL_FLASH_Lock();
+    uart_send("[RAW PAYLOAD] Flash locked.\r\n");
+    // Read back and print
+    uart_send("[RAW PAYLOAD] Readback from flash:\r\n");
+    for (int addr = 0x08100000; addr <= 0x08100020; addr += 0x10) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "@0x%08lX: ", (unsigned long)addr);
+        uart_send(msg);
+        uint8_t *ptr = (uint8_t *)addr;
+        for (int j = 0; j < 16; ++j) {
+            snprintf(msg, sizeof(msg), "%02X ", ptr[j]);
+            uart_send(msg);
+        }
+        uart_send("\r\n");
+    }
+}

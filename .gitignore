@@ -1,0 +1,13 @@
+# Node modules and cache
+node_modules/
+.cache/
+build/
+dist/
+*.log
+node_modules
+node_modules
+node_modules
+
+# Ignore environment files
+.env
+*.env
